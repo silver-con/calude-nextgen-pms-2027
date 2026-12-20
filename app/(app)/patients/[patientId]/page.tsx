@@ -57,7 +57,7 @@ async function Chart({ params }: Pick<PageProps<"/patients/[patientId]">, "param
 
   return (
     <>
-      <PatientChartHeader patient={patient} today={today} canEdit={access.permissions.has(EDIT_PATIENTS)} />
+      <PatientChartHeader patient={patient} today={today} canEdit={access.permissions.has(EDIT_PATIENTS)} activeTab="face-sheet" />
       <FaceSheet patient={patient} today={today} />
     </>
   );

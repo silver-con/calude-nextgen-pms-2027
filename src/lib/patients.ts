@@ -442,6 +442,13 @@ async function loadPatient(db: DbClient, organizationId: string, patientId: stri
         orderBy: [{ priority: "asc" }, { id: "asc" }],
         select: insuranceSelect,
       },
+      // For the clinical alert strip on every chart tab.
+      nkdaRecordedAt: true,
+      allergies: {
+        where: { organizationId, status: "ACTIVE", deletedAt: null },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        select: { id: true, allergenType: true, substanceName: true, reaction: true, severity: true },
+      },
     },
   });
 }
@@ -451,12 +458,16 @@ function withoutSsn<T extends { ssnLast4Encrypted: string | null }>({ ssnLast4En
   return { ...patient, hasSsn: ssnLast4Encrypted !== null };
 }
 
-/** Loads a chart and records the HIPAA VIEW entry. Null if not in this organization. */
-export async function getPatientChart(session: Session, patientId: string) {
+/**
+ * Loads a chart and records the HIPAA VIEW entry. Null if not in this
+ * organization. `viewResource` names the chart section that was opened, e.g.
+ * "PatientClinicalProfile"; the Face Sheet is recorded as "Patient".
+ */
+export async function getPatientChart(session: Session, patientId: string, viewResource = RESOURCE) {
   const patient = await loadPatient(prisma, session.organizationId, patientId);
   if (!patient) return null;
 
-  await recordAuditLog({ action: "VIEW", resourceType: RESOURCE, resourceId: patient.id }, { session });
+  await recordAuditLog({ action: "VIEW", resourceType: viewResource, resourceId: patient.id }, { session });
   return withoutSsn(patient);
 }
 

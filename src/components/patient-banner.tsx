@@ -1,14 +1,17 @@
 import Link from "next/link";
+import { AllergyAlertStrip } from "@/src/components/clinical/allergy-alert-strip";
 import { COVERAGE_LABELS, formatAge, formatDate, PRIORITY_LABELS, SEX_LABELS, toIsoDate } from "@/src/lib/patient-format";
 import type { PatientChart } from "@/src/lib/patients";
 
-const CHART_TABS = [
-  { label: "Face Sheet", built: true },
-  { label: "Clinical Profile", built: false },
-  { label: "SOAP Notes", built: false },
-  { label: "Labs & Orders", built: false },
-  { label: "Medications & Rx", built: false },
-  { label: "Documents", built: false },
+export type ChartTab = "face-sheet" | "clinical";
+
+const CHART_TABS: { label: string; tab?: ChartTab; path?: string }[] = [
+  { label: "Face Sheet", tab: "face-sheet", path: "" },
+  { label: "Clinical Profile", tab: "clinical", path: "/clinical" },
+  { label: "SOAP Notes" },
+  { label: "Labs & Orders" },
+  { label: "Medications & Rx" },
+  { label: "Documents" },
 ];
 
 /** A policy counts as active coverage today unless it has not started or has ended. */
@@ -26,10 +29,12 @@ export function PatientChartHeader({
   patient,
   today,
   canEdit,
+  activeTab,
 }: {
   patient: PatientChart;
   today: string;
   canEdit: boolean;
+  activeTab: ChartTab;
 }) {
   const provider = patient.primaryProvider
     ? `${patient.primaryProvider.firstName} ${patient.primaryProvider.lastName}`
@@ -99,28 +104,28 @@ export function PatientChartHeader({
         </div>
       </section>
 
-      <div
-        role="status"
-        aria-label="Clinical alerts"
-        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-x border-amber-200 bg-amber-50 px-5 py-2 text-sm text-amber-900"
-      >
-        <span className="font-semibold">Clinical alerts</span>
-        <span className="text-amber-800">
-          Allergies, problems and care alerts will appear here once the Clinical Profile is available.
-        </span>
-      </div>
+      <AllergyAlertStrip allergies={patient.allergies} nkda={patient.nkdaRecordedAt !== null} />
 
       <nav aria-label="Chart sections" className="overflow-x-auto rounded-b-lg border border-slate-200 bg-white">
         <ul className="flex min-w-max px-2">
-          {CHART_TABS.map(({ label, built }) => (
+          {CHART_TABS.map(({ label, tab, path }) => (
             <li key={label}>
-              {built ? (
+              {tab === activeTab ? (
                 <span
                   aria-current="page"
                   className="block border-b-2 border-teal-700 px-4 py-2.5 text-sm font-semibold text-teal-800"
                 >
                   {label}
                 </span>
+              ) : path !== undefined ? (
+                // No prefetch: opening a chart tab is an audited VIEW.
+                <Link
+                  href={`/patients/${patient.id}${path}`}
+                  prefetch={false}
+                  className="block border-b-2 border-transparent px-4 py-2.5 text-sm font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                >
+                  {label}
+                </Link>
               ) : (
                 <span className="flex items-center gap-1.5 border-b-2 border-transparent px-4 py-2.5 text-sm text-slate-500">
                   {label}

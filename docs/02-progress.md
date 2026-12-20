@@ -15,3 +15,6 @@
 - [x] App shell (`app/(app)/layout.tsx`): sidebar filtered by the user's permissions, with `Patients`, `Schedule` and `Audit Logs` marked "Soon", and a dev-only role switcher banner using the `dev_user_email` cookie.
 - [x] Staff & Permissions (`/admin/staff`, `/admin/staff/[userId]`): checkbox grid by category that saves a `GRANT`, a `REVOKE` or a reset to inherited on each click. The change and its `PERMISSION_CHANGE` audit entry are saved in one transaction (`src/lib/staff.ts`). Requires `users.manage`; admins cannot remove their own `users.manage`.
 - [x] **Phase 2A complete: Admin Shell & Staff Permission Checkboxes.**
+- [x] Timestamp fix: the app and seed connect with a UTC session (`src/lib/prisma.ts`, `prisma/seed.ts`), because Prisma sends times as UTC without an offset. Before deploying, check that the hosted connection pooler accepts this setting.
+- [x] Audit Logs (`/admin/audit-logs`): read-only table, newest first, in the clinic's time zone, with expandable before/after changes, filters by action and staff member (the person who acted), and 25 rows per page. Requires `audit.view`, and every query is limited to the user's organization (`src/lib/audit-logs.ts`).
+- [x] **Phase 2B complete: Read-Only HIPAA Audit Log Viewer.**

@@ -8,7 +8,9 @@ export type DbClient = PrismaClient | Prisma.TransactionClient;
 function createPrismaClient() {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new Error("DATABASE_URL is not set.");
-  return new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
+  // Prisma sends times as UTC without an offset, so the database session must
+  // use UTC too. Otherwise every stored time is shifted by the server's offset.
+  return new PrismaClient({ adapter: new PrismaPg({ connectionString, options: "-c timezone=UTC" }) });
 }
 
 // Hot reloads re-run this module in development. Keeping the client on

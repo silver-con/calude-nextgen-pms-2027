@@ -215,7 +215,8 @@ async function seed(prisma: PrismaClient) {
 }
 
 async function main() {
-  const adapter = new PrismaPg({ connectionString: getLocalDatabaseUrl() });
+  // UTC session, as in src/lib/prisma.ts, so that times are stored correctly.
+  const adapter = new PrismaPg({ connectionString: getLocalDatabaseUrl(), options: "-c timezone=UTC" });
   const prisma = new PrismaClient({ adapter });
   try {
     console.log(`Seeded ${ORGANIZATION.name}. Row counts:`);

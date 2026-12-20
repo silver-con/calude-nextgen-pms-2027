@@ -69,6 +69,48 @@ enum PolicyHolderRelationship {
   OTHER
 }
 
+enum AllergenType {
+  MEDICATION
+  FOOD
+  ENVIRONMENTAL
+  OTHER
+}
+
+enum AllergySeverity {
+  MILD
+  MODERATE
+  SEVERE
+  LIFE_THREATENING
+}
+
+enum AllergyStatus {
+  ACTIVE
+  INACTIVE
+  RESOLVED
+}
+
+enum ProblemStatus {
+  ACTIVE
+  CHRONIC
+  RESOLVED
+  RULE_OUT
+}
+
+enum MedicationRoute {
+  ORAL
+  TOPICAL
+  INJECTION
+  INHALATION
+  OTHER
+}
+
+enum MedicationStatus {
+  ACTIVE
+  DISCONTINUED
+  COMPLETED
+  ON_HOLD
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -98,6 +140,10 @@ model Organization {
   sequences           OrganizationSequence[]
   patients            Patient[]
   patientInsurances   PatientInsurance[]
+  patientAllergies    PatientAllergy[]
+  patientProblems     PatientProblem[]
+  patientMedications  PatientMedication[]
+  patientVitals       PatientVital[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -158,6 +204,11 @@ model User {
   overridesChanged    UserPermissionOverride[] @relation("OverrideChangedBy")
   auditLogs           AuditLog[]
   primaryPatients     Patient[]                @relation("PatientPrimaryProvider")
+  nkdaPatients        Patient[]                @relation("PatientNkdaRecordedBy")
+  allergiesRecorded   PatientAllergy[]         @relation("AllergyRecordedBy")
+  problemsRecorded    PatientProblem[]         @relation("ProblemRecordedBy")
+  medicationsRecorded PatientMedication[]      @relation("MedicationRecordedBy")
+  vitalsRecorded      PatientVital[]           @relation("VitalRecordedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -346,14 +397,27 @@ model Patient {
   emergencyContactRelationship String? @db.VarChar(50)
   emergencyContactPhone        String? @db.VarChar(20)
 
+  // Allergy review
+  /// Set when a clinician confirms "No Known Drug Allergies". Null means not
+  /// yet reviewed (shown as "Allergies not reviewed", never as NKDA). Triggers
+  /// in the migration SQL keep NKDA and an active medication allergy from
+  /// existing together; the app clears NKDA in the same transaction.
+  nkdaRecordedAt       DateTime? @db.Timestamptz(6)
+  nkdaRecordedByUserId String?   @db.Uuid
+
   createdAt DateTime  @default(now()) @db.Timestamptz(6)
   updatedAt DateTime  @updatedAt @db.Timestamptz(6)
   deletedAt DateTime? @db.Timestamptz(6)
 
-  organization    Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization    Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   /// Composite FK: the provider must be a User in the same organization.
-  primaryProvider User?              @relation("PatientPrimaryProvider", fields: [organizationId, primaryProviderId], references: [organizationId, id], onDelete: Restrict)
+  primaryProvider User?               @relation("PatientPrimaryProvider", fields: [organizationId, primaryProviderId], references: [organizationId, id], onDelete: Restrict)
+  nkdaRecordedBy  User?               @relation("PatientNkdaRecordedBy", fields: [organizationId, nkdaRecordedByUserId], references: [organizationId, id], onDelete: Restrict)
   insurances      PatientInsurance[]
+  allergies       PatientAllergy[]
+  problems        PatientProblem[]
+  medications     PatientMedication[]
+  vitals          PatientVital[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -398,4 +462,136 @@ model PatientInsurance {
   @@unique([organizationId, id])
   @@index([organizationId, patientId])
   @@index([organizationId, payerId])
+}
+
+// ─────────────────────────────────────────────
+// 5. Clinical profile (allergies, problems, medications, vitals)
+// ─────────────────────────────────────────────
+// All four tables are soft-delete only (hard DELETE/TRUNCATE blocked by
+// triggers in the migration SQL). CHECKs, the partial unique index on active
+// allergies, the BMI trigger and the NKDA triggers also live there.
+
+/// Allergy or intolerance. One active entry per substance per patient
+/// (partial unique index on lower(substanceName)).
+model PatientAllergy {
+  id               String           @id @default(uuid(7)) @db.Uuid
+  organizationId   String           @db.Uuid
+  patientId        String           @db.Uuid
+  allergenType     AllergenType
+  substanceName    String           @db.VarChar(200)
+  /// RxNorm CUI, digits only.
+  rxNormCode       String?          @db.VarChar(20)
+  /// e.g. "Hives", "Anaphylaxis". Null when unknown.
+  reaction         String?          @db.VarChar(500)
+  /// Null when unknown.
+  severity         AllergySeverity?
+  status           AllergyStatus    @default(ACTIVE)
+  onsetDate        DateTime?        @db.Date
+  recordedByUserId String           @db.Uuid
+  createdAt        DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
+  deletedAt        DateTime?        @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy   User         @relation("AllergyRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, status])
+}
+
+/// Problem list / past medical history, coded with ICD-10-CM.
+model PatientProblem {
+  id               String        @id @default(uuid(7)) @db.Uuid
+  organizationId   String        @db.Uuid
+  patientId        String        @db.Uuid
+  /// ICD-10-CM, stored uppercase with the dot, e.g. "E11.9", "I10".
+  icd10Code        String        @db.VarChar(8)
+  description      String        @db.VarChar(300)
+  status           ProblemStatus @default(ACTIVE)
+  onsetDate        DateTime?     @db.Date
+  /// Only when status = RESOLVED, and not before onsetDate.
+  resolvedDate     DateTime?     @db.Date
+  notes            String?       @db.VarChar(2000)
+  recordedByUserId String        @db.Uuid
+  createdAt        DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime      @updatedAt @db.Timestamptz(6)
+  deletedAt        DateTime?     @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy   User         @relation("ProblemRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, status])
+  @@index([organizationId, icd10Code])
+}
+
+/// Active and historical medication list, including outside prescriptions.
+model PatientMedication {
+  id               String           @id @default(uuid(7)) @db.Uuid
+  organizationId   String           @db.Uuid
+  patientId        String           @db.Uuid
+  medicationName   String           @db.VarChar(200)
+  /// RxNorm CUI, digits only.
+  rxNormCode       String?          @db.VarChar(20)
+  /// e.g. "500 mg"
+  dosage           String?          @db.VarChar(50)
+  route            MedicationRoute?
+  /// e.g. "Twice daily"
+  frequency        String?          @db.VarChar(100)
+  /// Patient instructions, e.g. "Take 1 tablet by mouth twice daily with food".
+  sig              String?          @db.VarChar(1000)
+  status           MedicationStatus @default(ACTIVE)
+  startDate        DateTime?        @db.Date
+  /// Not before startDate.
+  endDate          DateTime?        @db.Date
+  /// Free text so outside prescribers work too, e.g. "Dr. Jane Smith (Cardiology)".
+  prescribedByName String?          @db.VarChar(200)
+  recordedByUserId String           @db.Uuid
+  createdAt        DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
+  deletedAt        DateTime?        @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy   User         @relation("MedicationRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, status])
+}
+
+/// One set of flowsheet vitals. Plausible ranges are CHECKs in the migration SQL.
+model PatientVital {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  organizationId   String    @db.Uuid
+  patientId        String    @db.Uuid
+  /// When the vitals were taken (can differ from createdAt).
+  recordedAt       DateTime  @db.Timestamptz(6)
+  recordedByUserId String    @db.Uuid
+  heightInches     Decimal?  @db.Decimal(5, 2)
+  weightLbs        Decimal?  @db.Decimal(6, 2)
+  /// Set by a database trigger from height and weight (703 x lb / in^2,
+  /// rounded to 0.1). Any value the app sends is replaced.
+  bmi              Decimal?  @db.Decimal(4, 1)
+  bpSystolic       Int?      @db.SmallInt
+  bpDiastolic      Int?      @db.SmallInt
+  heartRate        Int?      @db.SmallInt
+  respiratoryRate  Int?      @db.SmallInt
+  tempFahrenheit   Decimal?  @db.Decimal(4, 1)
+  spo2Percent      Int?      @db.SmallInt
+  /// 0-10
+  painScore        Int?      @db.SmallInt
+  notes            String?   @db.VarChar(1000)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+  /// Entered in error. Vitals are never removed.
+  deletedAt        DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy   User         @relation("VitalRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, recordedAt(sort: Desc)])
 }

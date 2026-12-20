@@ -254,6 +254,376 @@ const PATIENTS: SeedPatient[] = [
   },
 ];
 
+// Clinical history for the test patients, keyed by "First Last". RxNorm codes
+// were checked against RxNav (NLM) on 2026-12-20; class allergies such as
+// "Penicillin" and non-drug allergens have no RxNorm code. Every entry is
+// recorded by the Provider. BMI is left out: the database computes it.
+type SeedClinical = {
+  /// Confirms No Known Drug Allergies (only valid with no active medication allergy).
+  nkda?: boolean;
+  allergies: Omit<Prisma.PatientAllergyUncheckedCreateInput, "organizationId" | "patientId" | "recordedByUserId">[];
+  problems: Omit<Prisma.PatientProblemUncheckedCreateInput, "organizationId" | "patientId" | "recordedByUserId">[];
+  medications: Omit<Prisma.PatientMedicationUncheckedCreateInput, "organizationId" | "patientId" | "recordedByUserId">[];
+  vitals: Omit<Prisma.PatientVitalUncheckedCreateInput, "organizationId" | "patientId" | "recordedByUserId" | "bmi">[];
+};
+
+const at = (iso: string) => new Date(iso);
+
+const CLINICAL: Record<string, SeedClinical> = {
+  "Robert Thompson": {
+    allergies: [
+      {
+        allergenType: "MEDICATION",
+        substanceName: "Penicillin",
+        reaction: "Hives and facial swelling",
+        severity: "MODERATE",
+        onsetDate: date("1974-05-01"),
+      },
+      {
+        allergenType: "MEDICATION",
+        substanceName: "Sulfamethoxazole",
+        rxNormCode: "10180",
+        reaction: "Diffuse maculopapular rash",
+        severity: "MILD",
+        onsetDate: date("2009-08-15"),
+      },
+    ],
+    problems: [
+      {
+        icd10Code: "I10",
+        description: "Essential (primary) hypertension",
+        status: "CHRONIC",
+        onsetDate: date("2011-04-12"),
+      },
+      {
+        icd10Code: "E11.9",
+        description: "Type 2 diabetes mellitus without complications",
+        status: "CHRONIC",
+        onsetDate: date("2016-09-20"),
+        notes: "Last A1c 7.1% (Nov 2026). Annual diabetic eye exam due.",
+      },
+      {
+        icd10Code: "E78.5",
+        description: "Hyperlipidemia, unspecified",
+        status: "CHRONIC",
+        onsetDate: date("2014-02-03"),
+      },
+      {
+        icd10Code: "M17.11",
+        description: "Unilateral primary osteoarthritis, right knee",
+        status: "ACTIVE",
+        onsetDate: date("2024-10-07"),
+      },
+      {
+        icd10Code: "J18.9",
+        description: "Pneumonia, unspecified organism",
+        status: "RESOLVED",
+        onsetDate: date("2024-01-08"),
+        resolvedDate: date("2024-02-02"),
+        notes: "Community-acquired; treated as outpatient with doxycycline.",
+      },
+    ],
+    medications: [
+      {
+        medicationName: "Metformin HCl 500 mg oral tablet",
+        rxNormCode: "861007",
+        dosage: "500 mg",
+        route: "ORAL",
+        frequency: "Twice daily",
+        sig: "Take 1 tablet by mouth twice daily with breakfast and dinner.",
+        status: "ACTIVE",
+        startDate: date("2016-09-20"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Lisinopril 10 mg oral tablet",
+        rxNormCode: "314076",
+        dosage: "10 mg",
+        route: "ORAL",
+        frequency: "Once daily",
+        sig: "Take 1 tablet by mouth once daily in the morning.",
+        status: "ACTIVE",
+        startDate: date("2019-06-11"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Atorvastatin 20 mg oral tablet",
+        rxNormCode: "617310",
+        dosage: "20 mg",
+        route: "ORAL",
+        frequency: "Once daily at bedtime",
+        sig: "Take 1 tablet by mouth every night at bedtime.",
+        status: "ACTIVE",
+        startDate: date("2014-02-03"),
+        prescribedByName: "Dr. Alan Reyes (Cardiology, outside practice)",
+      },
+      {
+        medicationName: "Aspirin 81 mg oral tablet",
+        rxNormCode: "243670",
+        dosage: "81 mg",
+        route: "ORAL",
+        frequency: "Once daily",
+        sig: "Take 1 tablet by mouth once daily.",
+        status: "ACTIVE",
+        startDate: date("2016-10-01"),
+        prescribedByName: "Over the counter",
+      },
+      {
+        medicationName: "Hydrochlorothiazide 25 mg oral tablet",
+        rxNormCode: "310798",
+        dosage: "25 mg",
+        route: "ORAL",
+        frequency: "Once daily",
+        sig: "Take 1 tablet by mouth once daily.",
+        status: "DISCONTINUED",
+        startDate: date("2011-04-12"),
+        endDate: date("2019-06-11"),
+        prescribedByName: "Dr. James Patel",
+      },
+    ],
+    vitals: [
+      {
+        recordedAt: at("2026-06-15T15:20:00Z"),
+        heightInches: 70,
+        weightLbs: 216.4,
+        bpSystolic: 142,
+        bpDiastolic: 88,
+        heartRate: 78,
+        respiratoryRate: 16,
+        tempFahrenheit: 98.1,
+        spo2Percent: 97,
+        painScore: 4,
+        notes: "Right knee pain with stairs.",
+      },
+      {
+        recordedAt: at("2026-12-01T16:05:00Z"),
+        heightInches: 70,
+        weightLbs: 211.8,
+        bpSystolic: 134,
+        bpDiastolic: 84,
+        heartRate: 74,
+        respiratoryRate: 16,
+        tempFahrenheit: 98.3,
+        spo2Percent: 97,
+        painScore: 3,
+      },
+    ],
+  },
+  "Sofia Ramirez": {
+    // Latex and pollen are not drugs, so NKDA still applies.
+    nkda: true,
+    allergies: [
+      {
+        allergenType: "ENVIRONMENTAL",
+        substanceName: "Latex",
+        reaction: "Contact dermatitis",
+        severity: "MODERATE",
+        onsetDate: date("2015-03-01"),
+      },
+      {
+        allergenType: "ENVIRONMENTAL",
+        substanceName: "Seasonal pollen (cedar, ragweed)",
+        reaction: "Sneezing, itchy watery eyes",
+        severity: "MILD",
+      },
+    ],
+    problems: [
+      {
+        icd10Code: "E03.9",
+        description: "Hypothyroidism, unspecified",
+        status: "CHRONIC",
+        onsetDate: date("2020-11-17"),
+        notes: "TSH 2.1 on current dose (Sep 2026).",
+      },
+      {
+        icd10Code: "J45.20",
+        description: "Mild intermittent asthma, uncomplicated",
+        status: "ACTIVE",
+        onsetDate: date("2001-05-01"),
+      },
+      {
+        icd10Code: "F41.1",
+        description: "Generalized anxiety disorder",
+        status: "ACTIVE",
+        onsetDate: date("2025-02-10"),
+      },
+      {
+        icd10Code: "G43.909",
+        description: "Migraine, unspecified, not intractable, without status migrainosus",
+        status: "RULE_OUT",
+        onsetDate: date("2026-11-20"),
+        notes: "Recurrent headaches; headache diary started.",
+      },
+      {
+        icd10Code: "O24.410",
+        description: "Gestational diabetes mellitus in pregnancy, diet controlled",
+        status: "RESOLVED",
+        onsetDate: date("2019-01-14"),
+        resolvedDate: date("2019-05-30"),
+      },
+    ],
+    medications: [
+      {
+        medicationName: "Levothyroxine sodium 50 mcg oral tablet",
+        rxNormCode: "966221",
+        dosage: "50 mcg",
+        route: "ORAL",
+        frequency: "Once daily before breakfast",
+        sig: "Take 1 tablet by mouth every morning on an empty stomach, 30 minutes before breakfast.",
+        status: "ACTIVE",
+        startDate: date("2020-11-17"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Albuterol HFA 90 mcg/actuation inhaler (ProAir HFA)",
+        rxNormCode: "2123076",
+        dosage: "90 mcg per puff",
+        route: "INHALATION",
+        frequency: "Every 4-6 hours as needed",
+        sig: "Inhale 2 puffs by mouth every 4 to 6 hours as needed for wheezing or shortness of breath.",
+        status: "ACTIVE",
+        startDate: date("2022-04-05"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Sertraline 50 mg oral tablet",
+        rxNormCode: "312941",
+        dosage: "50 mg",
+        route: "ORAL",
+        frequency: "Once daily",
+        sig: "Take 1 tablet by mouth once daily.",
+        status: "ACTIVE",
+        startDate: date("2025-03-03"),
+        prescribedByName: "Dr. Priya Shah (Psychiatry, outside practice)",
+      },
+    ],
+    vitals: [
+      {
+        recordedAt: at("2026-11-20T14:40:00Z"),
+        heightInches: 64,
+        weightLbs: 148.2,
+        bpSystolic: 118,
+        bpDiastolic: 76,
+        heartRate: 72,
+        respiratoryRate: 14,
+        tempFahrenheit: 98.6,
+        spo2Percent: 99,
+        painScore: 2,
+        notes: "Mild headache at visit.",
+      },
+    ],
+  },
+  "Ethan Brooks": {
+    allergies: [
+      {
+        allergenType: "FOOD",
+        substanceName: "Peanut",
+        reaction: "Anaphylaxis (throat tightness, wheezing, hives)",
+        severity: "LIFE_THREATENING",
+        onsetDate: date("2014-08-09"),
+      },
+      {
+        allergenType: "MEDICATION",
+        substanceName: "Amoxicillin",
+        rxNormCode: "723",
+        reaction: "Rash",
+        severity: "MILD",
+        onsetDate: date("2016-02-22"),
+      },
+    ],
+    problems: [
+      {
+        icd10Code: "Z91.010",
+        description: "Allergy to peanuts",
+        status: "CHRONIC",
+        onsetDate: date("2014-08-09"),
+        notes: "Carries epinephrine auto-injector; school action plan on file.",
+      },
+      {
+        icd10Code: "J30.2",
+        description: "Other seasonal allergic rhinitis",
+        status: "ACTIVE",
+        onsetDate: date("2019-03-15"),
+      },
+      {
+        icd10Code: "F90.0",
+        description: "Attention-deficit hyperactivity disorder, predominantly inattentive type",
+        status: "ACTIVE",
+        onsetDate: date("2021-10-04"),
+      },
+      {
+        icd10Code: "S52.521A",
+        description: "Torus fracture of lower end of right radius, initial encounter for closed fracture",
+        status: "RESOLVED",
+        onsetDate: date("2021-07-03"),
+        resolvedDate: date("2021-08-20"),
+      },
+    ],
+    medications: [
+      {
+        medicationName: "Epinephrine 0.3 mg auto-injector (EpiPen)",
+        rxNormCode: "1870230",
+        dosage: "0.3 mg",
+        route: "INJECTION",
+        frequency: "Once as needed for anaphylaxis",
+        sig: "Inject 0.3 mg into the outer thigh at the first sign of a severe allergic reaction, then call 911. May repeat once after 5-15 minutes.",
+        status: "ACTIVE",
+        startDate: date("2024-06-10"),
+        prescribedByName: "Dr. Susan Kim (Pediatric Allergy, outside practice)",
+      },
+      {
+        medicationName: "Cetirizine HCl 10 mg oral tablet",
+        rxNormCode: "1014678",
+        dosage: "10 mg",
+        route: "ORAL",
+        frequency: "Once daily",
+        sig: "Take 1 tablet by mouth once daily during allergy season.",
+        status: "ACTIVE",
+        startDate: date("2019-03-15"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Methylphenidate ER 18 mg oral tablet (24 hr)",
+        rxNormCode: "1091155",
+        dosage: "18 mg",
+        route: "ORAL",
+        frequency: "Once daily in the morning",
+        sig: "Take 1 tablet by mouth every morning. Swallow whole; do not crush or chew.",
+        status: "ACTIVE",
+        startDate: date("2021-10-18"),
+        prescribedByName: "Dr. James Patel",
+      },
+      {
+        medicationName: "Ibuprofen 400 mg oral tablet",
+        rxNormCode: "197805",
+        dosage: "400 mg",
+        route: "ORAL",
+        frequency: "Every 6-8 hours as needed",
+        sig: "Take 1 tablet by mouth every 6 to 8 hours as needed for wrist pain, with food.",
+        status: "COMPLETED",
+        startDate: date("2021-07-03"),
+        endDate: date("2021-07-17"),
+        prescribedByName: "Urgent care (outside)",
+      },
+    ],
+    vitals: [
+      {
+        recordedAt: at("2026-08-12T15:10:00Z"),
+        heightInches: 64.5,
+        weightLbs: 112.6,
+        bpSystolic: 112,
+        bpDiastolic: 70,
+        heartRate: 82,
+        respiratoryRate: 18,
+        tempFahrenheit: 98.4,
+        spo2Percent: 99,
+        painScore: 0,
+        notes: "Back-to-school physical.",
+      },
+    ],
+  },
+};
+
 function getLocalDatabaseUrl(): string {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set.");
@@ -424,6 +794,99 @@ async function seed(prisma: PrismaClient) {
         });
       }
 
+      // Clinical history. Each section (allergies, problems, medications,
+      // vitals) is added only while the patient has none of that kind, so a
+      // repeat run, or entries added later in the app, are left alone. Each
+      // new entry gets a CREATE audit row; NKDA gets an UPDATE on the patient.
+      const providerId = getOrThrow(userIds, "Provider");
+      const audit = (action: "CREATE" | "UPDATE", resourceType: string, resourceId: string, changes: Prisma.InputJsonValue) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: providerId,
+            actorRole: "Provider",
+            action,
+            resourceType,
+            resourceId,
+            userAgent: "prisma-seed",
+            changes,
+          },
+        });
+
+      for (const [fullName, clinical] of Object.entries(CLINICAL)) {
+        const seedPatient = PATIENTS.find((p) => `${p.firstName} ${p.lastName}` === fullName);
+        if (!seedPatient) throw new Error(`Seed data is missing patient "${fullName}".`);
+        const patient = await tx.patient.findFirst({
+          where: {
+            organizationId,
+            firstName: seedPatient.firstName,
+            lastName: seedPatient.lastName,
+            dateOfBirth: seedPatient.dateOfBirth,
+          },
+          select: { id: true, nkdaRecordedAt: true },
+        });
+        if (!patient) throw new Error(`Patient "${fullName}" was not found.`);
+
+        const owner = { organizationId, patientId: patient.id, recordedByUserId: providerId };
+        const scope = { organizationId, patientId: patient.id };
+
+        if ((await tx.patientAllergy.count({ where: scope })) === 0) {
+          for (const allergy of clinical.allergies) {
+            const row = await tx.patientAllergy.create({ data: { ...allergy, ...owner } });
+            await audit("CREATE", "PatientAllergy", row.id, {
+              before: null,
+              after: { patientId: patient.id, substanceName: row.substanceName, allergenType: row.allergenType, severity: row.severity, status: row.status },
+            });
+          }
+        }
+
+        if (clinical.nkda && !patient.nkdaRecordedAt) {
+          const updated = await tx.patient.update({
+            where: { organizationId_id: { organizationId, id: patient.id } },
+            data: { nkdaRecordedAt: new Date(), nkdaRecordedByUserId: providerId },
+          });
+          await audit("UPDATE", "Patient", patient.id, {
+            before: { nkdaRecordedAt: null, nkdaRecordedByUserId: null },
+            after: { nkdaRecordedAt: updated.nkdaRecordedAt, nkdaRecordedByUserId: providerId },
+          });
+        }
+
+        if ((await tx.patientProblem.count({ where: scope })) === 0) {
+          for (const problem of clinical.problems) {
+            const row = await tx.patientProblem.create({ data: { ...problem, ...owner } });
+            await audit("CREATE", "PatientProblem", row.id, {
+              before: null,
+              after: { patientId: patient.id, icd10Code: row.icd10Code, description: row.description, status: row.status },
+            });
+          }
+        }
+
+        if ((await tx.patientMedication.count({ where: scope })) === 0) {
+          for (const medication of clinical.medications) {
+            const row = await tx.patientMedication.create({ data: { ...medication, ...owner } });
+            await audit("CREATE", "PatientMedication", row.id, {
+              before: null,
+              after: { patientId: patient.id, medicationName: row.medicationName, rxNormCode: row.rxNormCode, status: row.status },
+            });
+          }
+        }
+
+        if ((await tx.patientVital.count({ where: scope })) === 0) {
+          for (const vital of clinical.vitals) {
+            const row = await tx.patientVital.create({ data: { ...vital, ...owner } });
+            await audit("CREATE", "PatientVital", row.id, {
+              before: null,
+              after: {
+                patientId: patient.id,
+                recordedAt: row.recordedAt.toISOString(),
+                bmi: row.bmi?.toString() ?? null,
+                bp: row.bpSystolic ? `${row.bpSystolic}/${row.bpDiastolic}` : null,
+              },
+            });
+          }
+        }
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -435,6 +898,11 @@ async function seed(prisma: PrismaClient) {
         overrides: await tx.userPermissionOverride.count({ where }),
         patients: await tx.patient.count({ where }),
         patientInsurances: await tx.patientInsurance.count({ where }),
+        patientAllergies: await tx.patientAllergy.count({ where }),
+        patientsNkda: await tx.patient.count({ where: { organizationId, nkdaRecordedAt: { not: null } } }),
+        patientProblems: await tx.patientProblem.count({ where }),
+        patientMedications: await tx.patientMedication.count({ where }),
+        patientVitals: await tx.patientVital.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

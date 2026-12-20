@@ -7,6 +7,7 @@
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
+import type { Prisma } from "../app/generated/prisma/client";
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -82,6 +83,174 @@ const ROLES: {
     description: "Billing and claims",
     permissions: ["patient.view", "billing.view", "billing.manage"],
     user: { firstName: "David", lastName: "Nguyen", email: "david.nguyen@democlinic.local" },
+  },
+];
+
+// Test patients. Names, member IDs, phone numbers (555-01xx) and NCPDP IDs are
+// fictional. Payer names and EDI payer IDs are real so claims work can use
+// them later; the Medicare MBI is the example published by CMS.
+// ssnLast4Encrypted is left empty until the encryption helper exists.
+type SeedPatient = Omit<Prisma.PatientUncheckedCreateInput, "organizationId" | "mrn" | "primaryProviderId"> & {
+  dateOfBirth: Date;
+  primaryProviderRole?: string;
+  insurances: Prisma.PatientInsuranceUncheckedCreateWithoutPatientInput[];
+};
+
+const date = (iso: string) => new Date(`${iso}T00:00:00Z`);
+
+const PATIENTS: SeedPatient[] = [
+  {
+    firstName: "Robert",
+    middleName: "Allen",
+    lastName: "Thompson",
+    preferredName: "Bob",
+    dateOfBirth: date("1958-03-14"),
+    administrativeSex: "MALE",
+    preferredLanguage: "en",
+    email: "bob.thompson@example.com",
+    phoneMobile: "(972) 555-0141",
+    phoneHome: "(972) 555-0142",
+    preferredContactMethod: "PHONE",
+    addressLine1: "4817 Stonebridge Dr",
+    city: "McKinney",
+    state: "TX",
+    postalCode: "75070",
+    primaryProviderRole: "Provider",
+    preferredPharmacyName: "CVS Pharmacy - Eldorado Pkwy",
+    preferredPharmacyNcpdpId: "4598213",
+    preferredPharmacyPhone: "(972) 555-0177",
+    preferredPharmacyAddress: "3001 W Eldorado Pkwy, McKinney, TX 75070",
+    emergencyContactName: "Linda Thompson",
+    emergencyContactRelationship: "Spouse",
+    emergencyContactPhone: "(972) 555-0143",
+    insurances: [
+      {
+        priority: "PRIMARY",
+        coverageType: "MEDICARE",
+        payerName: "Novitas Solutions - Medicare Part B (JH, Texas)",
+        payerId: "04412",
+        planName: "Original Medicare Part B",
+        memberId: "1EG4TE5MK72",
+        relationshipToPatient: "SELF",
+        effectiveDate: date("2023-03-01"),
+      },
+      {
+        priority: "SECONDARY",
+        coverageType: "COMMERCIAL",
+        payerName: "AARP Medicare Supplement (UnitedHealthcare)",
+        payerId: "36273",
+        planName: "Medicare Supplement Plan G",
+        memberId: "AARP3381045927",
+        relationshipToPatient: "SELF",
+        effectiveDate: date("2023-03-01"),
+      },
+    ],
+  },
+  {
+    firstName: "Sofia",
+    middleName: "Isabel",
+    lastName: "Ramirez",
+    preferredName: "Sofi",
+    dateOfBirth: date("1987-09-22"),
+    administrativeSex: "FEMALE",
+    genderIdentity: "Female",
+    preferredLanguage: "es",
+    email: "sofia.ramirez@example.com",
+    phoneMobile: "(469) 555-0128",
+    preferredContactMethod: "SMS",
+    addressLine1: "912 Hidden Creek Ln",
+    addressLine2: "Apt 3B",
+    city: "Allen",
+    state: "TX",
+    postalCode: "75013",
+    primaryProviderRole: "Provider",
+    preferredPharmacyName: "Walgreens - Stacy Rd",
+    preferredPharmacyNcpdpId: "4587760",
+    preferredPharmacyPhone: "(469) 555-0182",
+    preferredPharmacyAddress: "190 E Stacy Rd, Allen, TX 75002",
+    emergencyContactName: "Miguel Ramirez",
+    emergencyContactRelationship: "Spouse",
+    emergencyContactPhone: "(469) 555-0129",
+    insurances: [
+      {
+        priority: "PRIMARY",
+        coverageType: "COMMERCIAL",
+        payerName: "Blue Cross Blue Shield of Texas",
+        payerId: "84980",
+        planName: "Blue Choice PPO",
+        memberId: "XOJ847215936",
+        groupNumber: "TX0193847",
+        relationshipToPatient: "SELF",
+        effectiveDate: date("2025-01-01"),
+      },
+      {
+        // Spouse's employer plan covers her as a dependent.
+        priority: "SECONDARY",
+        coverageType: "COMMERCIAL",
+        payerName: "Aetna",
+        payerId: "60054",
+        planName: "Aetna Open Access Managed Choice",
+        memberId: "W284619730",
+        groupNumber: "0882214-010",
+        policyHolderName: "Miguel A Ramirez",
+        policyHolderDob: date("1985-01-10"),
+        relationshipToPatient: "SPOUSE",
+        effectiveDate: date("2024-07-01"),
+      },
+    ],
+  },
+  {
+    firstName: "Ethan",
+    middleName: "Michael",
+    lastName: "Brooks",
+    dateOfBirth: date("2012-06-05"),
+    administrativeSex: "MALE",
+    preferredLanguage: "en",
+    phoneMobile: "(214) 555-0163",
+    preferredContactMethod: "PHONE",
+    addressLine1: "2205 Wilmeth Rd",
+    city: "McKinney",
+    state: "TX",
+    postalCode: "75071-2234",
+    primaryProviderRole: "Provider",
+    preferredPharmacyName: "Kroger Pharmacy - Hardin Blvd",
+    preferredPharmacyNcpdpId: "4571094",
+    preferredPharmacyPhone: "(214) 555-0188",
+    preferredPharmacyAddress: "6151 Hardin Blvd, McKinney, TX 75071",
+    emergencyContactName: "Karen Brooks",
+    emergencyContactRelationship: "Mother",
+    emergencyContactPhone: "(214) 555-0164",
+    // Covered by both parents. Birthday rule: the parent whose birthday comes
+    // first in the year (father, April) is primary; the mother (November) is
+    // secondary.
+    insurances: [
+      {
+        priority: "PRIMARY",
+        coverageType: "COMMERCIAL",
+        payerName: "Cigna Healthcare",
+        payerId: "62308",
+        planName: "Cigna Open Access Plus",
+        memberId: "U73390518",
+        groupNumber: "3340127",
+        policyHolderName: "Mark D Brooks",
+        policyHolderDob: date("1979-04-18"),
+        relationshipToPatient: "CHILD",
+        effectiveDate: date("2022-01-01"),
+      },
+      {
+        priority: "SECONDARY",
+        coverageType: "COMMERCIAL",
+        payerName: "UnitedHealthcare",
+        payerId: "87726",
+        planName: "UnitedHealthcare Choice Plus",
+        memberId: "918273645",
+        groupNumber: "705512",
+        policyHolderName: "Karen L Brooks",
+        policyHolderDob: date("1980-11-30"),
+        relationshipToPatient: "CHILD",
+        effectiveDate: date("2023-01-01"),
+      },
+    ],
   },
 ];
 
@@ -198,6 +367,63 @@ async function seed(prisma: PrismaClient) {
         });
       }
 
+      // Test patients. A patient is matched by name and date of birth, so a
+      // repeat run creates nothing. MRNs come from the per-organization
+      // counter in the same transaction, as the app will do.
+      for (const { primaryProviderRole, insurances, ...patient } of PATIENTS) {
+        const found = await tx.patient.findFirst({
+          where: {
+            organizationId,
+            firstName: patient.firstName,
+            lastName: patient.lastName,
+            dateOfBirth: patient.dateOfBirth,
+          },
+        });
+        if (found) continue;
+
+        const { lastValue } = await tx.organizationSequence.upsert({
+          where: { organizationId_key: { organizationId, key: "MRN" } },
+          create: { organizationId, key: "MRN", lastValue: 101 },
+          update: { lastValue: { increment: 1 } },
+        });
+        const created = await tx.patient.create({
+          data: {
+            ...patient,
+            organizationId,
+            mrn: `MRN-${String(lastValue).padStart(6, "0")}`,
+            primaryProviderId: primaryProviderRole ? getOrThrow(userIds, primaryProviderRole) : null,
+            // organizationId comes from the patient through the composite FK.
+            insurances: { create: insurances },
+          },
+          include: { insurances: true },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: adminId,
+            actorRole: "Clinic Admin",
+            action: "CREATE",
+            resourceType: "Patient",
+            resourceId: created.id,
+            userAgent: "prisma-seed",
+            changes: {
+              before: null,
+              after: {
+                mrn: created.mrn,
+                firstName: created.firstName,
+                lastName: created.lastName,
+                insurances: created.insurances.map((policy) => ({
+                  id: policy.id,
+                  priority: policy.priority,
+                  payerName: policy.payerName,
+                })),
+              },
+            },
+          },
+        });
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -207,6 +433,8 @@ async function seed(prisma: PrismaClient) {
         rolePermissions: await tx.rolePermission.count({ where }),
         users: await tx.user.count({ where }),
         overrides: await tx.userPermissionOverride.count({ where }),
+        patients: await tx.patient.count({ where }),
+        patientInsurances: await tx.patientInsurance.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

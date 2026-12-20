@@ -34,6 +34,41 @@ enum AuditAction {
   PERMISSION_CHANGE
 }
 
+enum AdministrativeSex {
+  MALE
+  FEMALE
+  OTHER
+  UNKNOWN
+}
+
+enum ContactMethod {
+  SMS
+  PHONE
+  EMAIL
+}
+
+enum InsurancePriority {
+  PRIMARY
+  SECONDARY
+  TERTIARY
+}
+
+enum CoverageType {
+  COMMERCIAL
+  MEDICARE
+  MEDICAID
+  WORKERS_COMP
+  AUTO_NO_FAULT
+  SELF_PAY
+}
+
+enum PolicyHolderRelationship {
+  SELF
+  SPOUSE
+  CHILD
+  OTHER
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -60,6 +95,9 @@ model Organization {
   rolePermissions     RolePermission[]
   permissionOverrides UserPermissionOverride[]
   auditLogs           AuditLog[]
+  sequences           OrganizationSequence[]
+  patients            Patient[]
+  patientInsurances   PatientInsurance[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -119,6 +157,7 @@ model User {
   permissionOverrides UserPermissionOverride[] @relation("OverrideTarget")
   overridesChanged    UserPermissionOverride[] @relation("OverrideChangedBy")
   auditLogs           AuditLog[]
+  primaryPatients     Patient[]                @relation("PatientPrimaryProvider")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -234,4 +273,129 @@ model AuditLog {
   @@index([organizationId, resourceType, resourceId])
   @@index([organizationId, actorUserId, timestamp(sort: Desc)])
   @@index([organizationId, action, timestamp(sort: Desc)])
+}
+
+// ─────────────────────────────────────────────
+// 4. Patient master registry
+// ─────────────────────────────────────────────
+
+/// Per-organization counter for human-readable numbers (key "MRN" for now).
+/// The next MRN is taken with INSERT ... ON CONFLICT DO UPDATE ... RETURNING
+/// in the same transaction as the patient insert. A rollback also rolls back
+/// the counter, so MRNs have no gaps or duplicates.
+model OrganizationSequence {
+  organizationId String   @db.Uuid
+  key            String   @db.VarChar(50)
+  /// Last number issued. Starts at 100, so the first patient is MRN-000101.
+  lastValue      Int      @default(100)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@id([organizationId, key])
+}
+
+/// Patient master record. isActive = false means inactive (moved, deceased)
+/// but still searchable. deletedAt means entered in error and hidden.
+/// Hard DELETE is blocked by a trigger (see migration SQL).
+model Patient {
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organizationId String  @db.Uuid
+  /// e.g. "MRN-000101", unique per organization, never reused.
+  mrn            String  @db.VarChar(20)
+  isActive       Boolean @default(true)
+
+  // Legal & preferred demographics
+  firstName         String            @db.VarChar(100)
+  middleName        String?           @db.VarChar(100)
+  lastName          String            @db.VarChar(100)
+  preferredName     String?           @db.VarChar(100)
+  dateOfBirth       DateTime          @db.Date
+  administrativeSex AdministrativeSex @default(UNKNOWN)
+  genderIdentity    String?           @db.VarChar(100)
+  /// BCP 47 language code, e.g. "en", "es".
+  preferredLanguage String?           @db.VarChar(35)
+  /// AES-256-GCM ciphertext of the last 4 SSN digits. Never stored in plain
+  /// text; the UI shows ***-**-1234 and each reveal is audited.
+  ssnLast4Encrypted String?           @db.VarChar(200)
+
+  // Contact & address
+  /// Stored lowercase.
+  email                  String?        @db.VarChar(254)
+  phoneMobile            String?        @db.VarChar(20)
+  phoneHome              String?        @db.VarChar(20)
+  preferredContactMethod ContactMethod?
+  addressLine1           String?        @db.VarChar(200)
+  addressLine2           String?        @db.VarChar(200)
+  city                   String?        @db.VarChar(100)
+  /// Two-letter USPS state code.
+  state                  String?        @db.Char(2)
+  /// "75070" or "75070-1234".
+  postalCode             String?        @db.VarChar(10)
+
+  // Clinical & pharmacy defaults
+  primaryProviderId        String? @db.Uuid
+  preferredPharmacyName    String? @db.VarChar(200)
+  /// 7-digit NCPDP ID.
+  preferredPharmacyNcpdpId String? @db.VarChar(7)
+  preferredPharmacyPhone   String? @db.VarChar(20)
+  preferredPharmacyAddress String? @db.VarChar(300)
+
+  // Emergency contact
+  emergencyContactName         String? @db.VarChar(200)
+  emergencyContactRelationship String? @db.VarChar(50)
+  emergencyContactPhone        String? @db.VarChar(20)
+
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt DateTime? @db.Timestamptz(6)
+
+  organization    Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  /// Composite FK: the provider must be a User in the same organization.
+  primaryProvider User?              @relation("PatientPrimaryProvider", fields: [organizationId, primaryProviderId], references: [organizationId, id], onDelete: Restrict)
+  insurances      PatientInsurance[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, mrn])
+  @@index([organizationId, lastName, firstName])
+  @@index([organizationId, dateOfBirth])
+  @@index([organizationId, primaryProviderId])
+}
+
+/// A patient's coverage: primary/secondary/tertiary, including workers' comp
+/// and auto/no-fault. Policies are soft-deleted, never removed.
+/// Only one active policy per priority per patient (partial unique index in
+/// migration SQL).
+model PatientInsurance {
+  id                    String                   @id @default(uuid(7)) @db.Uuid
+  organizationId        String                   @db.Uuid
+  patientId             String                   @db.Uuid
+  priority              InsurancePriority
+  coverageType          CoverageType
+  /// For SELF_PAY, e.g. "Self Pay".
+  payerName             String                   @db.VarChar(200)
+  /// EDI payer ID used on claims.
+  payerId               String?                  @db.VarChar(20)
+  planName              String?                  @db.VarChar(200)
+  /// Required unless coverageType = SELF_PAY (CHECK in migration SQL).
+  memberId              String?                  @db.VarChar(50)
+  groupNumber           String?                  @db.VarChar(50)
+  /// Null when relationshipToPatient = SELF (use the patient's own details).
+  policyHolderName      String?                  @db.VarChar(200)
+  policyHolderDob       DateTime?                @db.Date
+  relationshipToPatient PolicyHolderRelationship @default(SELF)
+  effectiveDate         DateTime?                @db.Date
+  terminationDate       DateTime?                @db.Date
+  isActive              Boolean                  @default(true)
+  createdAt             DateTime                 @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime                 @updatedAt @db.Timestamptz(6)
+  deletedAt             DateTime?                @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  /// Composite FK: the policy and patient must share an organization.
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId])
+  @@index([organizationId, payerId])
 }

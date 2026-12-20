@@ -1,7 +1,5 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Get a free hosted Postgres database in seconds: `npx create-db`
+// NextGen PMS 2027 - Foundation schema (multi-tenancy, RBAC, HIPAA audit)
+// Prisma 7: the datasource URL lives in prisma7.config.ts, not here.
 
 generator client {
   provider = "prisma-client"
@@ -10,4 +8,230 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────
+
+enum LocationType {
+  PHYSICAL
+  TELEHEALTH
+}
+
+enum OverrideEffect {
+  GRANT
+  REVOKE
+}
+
+enum AuditAction {
+  VIEW
+  CREATE
+  UPDATE
+  EXPORT
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  PERMISSION_CHANGE
+}
+
+// ─────────────────────────────────────────────
+// 1. Multi-tenancy
+// ─────────────────────────────────────────────
+
+/// Top-level tenant: a medical group or solo practice.
+model Organization {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  name      String    @db.VarChar(200)
+  /// Type 2 (organizational) NPI, 10 digits.
+  npi       String?   @unique @db.VarChar(10)
+  /// Federal EIN, stored as "12-3456789".
+  taxId     String?   @db.VarChar(10)
+  /// IANA time zone, e.g. "America/Chicago".
+  timezone  String    @db.VarChar(64)
+  isActive  Boolean   @default(true)
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt DateTime? @db.Timestamptz(6)
+
+  locations           ClinicLocation[]
+  users               User[]
+  roles               Role[]
+  permissions         Permission[]
+  rolePermissions     RolePermission[]
+  permissionOverrides UserPermissionOverride[]
+  auditLogs           AuditLog[]
+}
+
+/// Facility: a physical or telehealth location under an Organization.
+model ClinicLocation {
+  id             String       @id @default(uuid(7)) @db.Uuid
+  organizationId String       @db.Uuid
+  name           String       @db.VarChar(200)
+  type           LocationType @default(PHYSICAL)
+  /// Optional facility-level NPI.
+  npi            String?      @db.VarChar(10)
+  addressLine1   String?      @db.VarChar(200)
+  addressLine2   String?      @db.VarChar(200)
+  city           String?      @db.VarChar(100)
+  /// Two-letter USPS state code.
+  state          String?      @db.Char(2)
+  postalCode     String?      @db.VarChar(10)
+  phone          String?      @db.VarChar(20)
+  /// Overrides Organization.timezone when set.
+  timezone       String?      @db.VarChar(64)
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime?    @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+// ─────────────────────────────────────────────
+// 2. Access control (RBAC + per-user checkbox overrides)
+// ─────────────────────────────────────────────
+
+model User {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  roleId         String    @db.Uuid
+  /// Stored lowercase. Globally unique so login needs only an email.
+  email          String    @unique @db.VarChar(254)
+  firstName      String    @db.VarChar(100)
+  lastName       String    @db.VarChar(100)
+  /// Null until real auth is built (dev uses DEV_AUTH_BYPASS).
+  passwordHash   String?
+  mfaEnabled     Boolean   @default(false)
+  isActive       Boolean   @default(true)
+  lastLoginAt    DateTime? @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  /// Composite FK: a user's role must belong to the same organization.
+  role         Role         @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict)
+
+  permissionOverrides UserPermissionOverride[] @relation("OverrideTarget")
+  overridesChanged    UserPermissionOverride[] @relation("OverrideChangedBy")
+  auditLogs           AuditLog[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId])
+  @@index([organizationId, roleId])
+}
+
+/// Base role template per organization (Clinic Admin, Provider, Receptionist, Biller).
+model Role {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  name           String    @db.VarChar(100)
+  description    String?   @db.VarChar(500)
+  /// Seeded roles that cannot be renamed or removed.
+  isSystem       Boolean   @default(false)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  users        User[]
+  permissions  RolePermission[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+/// Granular action, e.g. "patient.view", "rx.prescribe", "audit.view".
+/// Seeded per organization so every table carries organizationId.
+model Permission {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @db.Uuid
+  key            String   @db.VarChar(100)
+  description    String?  @db.VarChar(500)
+  /// UI grouping for the checkbox grid, e.g. "Patients", "Billing".
+  category       String   @db.VarChar(50)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+
+  organization Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  roles        RolePermission[]
+  overrides    UserPermissionOverride[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, key])
+  @@index([organizationId])
+}
+
+/// Which permissions a base role includes (the default-checked boxes).
+model RolePermission {
+  organizationId String   @db.Uuid
+  roleId         String   @db.Uuid
+  permissionId   String   @db.Uuid
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  role         Role         @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict)
+  permission   Permission   @relation(fields: [organizationId, permissionId], references: [organizationId, id], onDelete: Restrict)
+
+  @@id([organizationId, roleId, permissionId])
+  @@index([organizationId, permissionId])
+}
+
+/// Per-user checkbox override on top of the base role.
+/// No row = inherited from role. GRANT adds, REVOKE removes.
+model UserPermissionOverride {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  organizationId  String         @db.Uuid
+  userId          String         @db.Uuid
+  permissionId    String         @db.Uuid
+  effect          OverrideEffect
+  reason          String?        @db.VarChar(500)
+  changedByUserId String         @db.Uuid
+  createdAt       DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user         User         @relation("OverrideTarget", fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict)
+  permission   Permission   @relation(fields: [organizationId, permissionId], references: [organizationId, id], onDelete: Restrict)
+  changedBy    User         @relation("OverrideChangedBy", fields: [organizationId, changedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, userId, permissionId])
+  @@index([organizationId, permissionId])
+}
+
+// ─────────────────────────────────────────────
+// 3. Immutable HIPAA audit engine
+// ─────────────────────────────────────────────
+
+/// Append-only. UPDATE/DELETE/TRUNCATE are blocked in the database
+/// (trigger + revoked grants, added in the migration SQL).
+model AuditLog {
+  id             String      @id @default(uuid(7)) @db.Uuid
+  organizationId String      @db.Uuid
+  timestamp      DateTime    @default(now()) @db.Timestamptz(6)
+  /// Null for events with no known user, e.g. LOGIN_FAILED on an unknown email.
+  actorUserId    String?     @db.Uuid
+  /// Role name snapshot at the time of the event (roles can be renamed later).
+  actorRole      String?     @db.VarChar(100)
+  action         AuditAction
+  /// e.g. "Patient", "User", "UserPermissionOverride".
+  resourceType   String      @db.VarChar(100)
+  resourceId     String?     @db.VarChar(100)
+  ipAddress      String?     @db.VarChar(45)
+  userAgent      String?     @db.VarChar(512)
+  /// { "before": {...}, "after": {...} }
+  changes        Json?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  actor        User?        @relation(fields: [organizationId, actorUserId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([organizationId, timestamp(sort: Desc)])
+  @@index([organizationId, resourceType, resourceId])
+  @@index([organizationId, actorUserId, timestamp(sort: Desc)])
+  @@index([organizationId, action, timestamp(sort: Desc)])
 }

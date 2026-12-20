@@ -15,7 +15,7 @@ const SECTIONS: { title: string; items: NavItem[] }[] = [
   {
     title: "Clinic",
     items: [
-      { label: "Patients", permission: "patient.view" },
+      { label: "Patients", href: "/patients", permission: "patient.view" },
       { label: "Schedule", permission: "schedule.view" },
     ],
   },

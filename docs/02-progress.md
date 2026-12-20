@@ -9,3 +9,4 @@
 - [x] Foundation Prisma schema: multi-tenancy (`Organization`, `ClinicLocation`), access control (`User`, `Role`, `Permission`, `RolePermission`, `UserPermissionOverride` with GRANT/REVOKE), and HIPAA `AuditLog`. Composite `(organizationId, id)` foreign keys block cross-tenant links.
 - [x] Initial migration `20261220193000_init` applied to `nextgen_pms_2027`, including a PostgreSQL trigger that blocks UPDATE, DELETE and TRUNCATE on `AuditLog` (append-only) plus revoked modify privileges.
 - [x] Prisma client generated (`app/generated/prisma`).
+- [x] Idempotent seed (`prisma/seed.ts`, `npx prisma db seed`): `Demo Clinic LLC` + `Main Clinic - McKinney`, 11 permissions in 5 categories, 4 system roles (Clinic Admin, Provider, Receptionist, Biller), 4 staff users, and a sample `GRANT billing.view` override for the Receptionist with its `PERMISSION_CHANGE` audit entry.

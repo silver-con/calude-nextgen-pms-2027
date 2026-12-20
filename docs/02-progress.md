@@ -1,3 +1,6 @@
 # NextGen PMS 2027 - Build Progress
 
 - [x] Initial project scaffolding, Prisma setup, and docs initialized.
+- [x] Isolated local PostgreSQL database configured (`nextgen_pms_2027` on `localhost:5432`).
+- [x] Local dev server configured to run on port `3001`.
+- [x] Local Git repository configured (`main` branch).

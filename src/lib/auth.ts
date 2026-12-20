@@ -38,7 +38,7 @@ export class ForbiddenError extends Error {
   }
 }
 
-function isDevAuthBypassEnabled() {
+export function isDevAuthBypassEnabled() {
   return process.env.NODE_ENV === "development" && process.env.DEV_AUTH_BYPASS === "true";
 }
 

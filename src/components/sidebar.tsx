@@ -1,0 +1,78 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+
+type NavItem = {
+  label: string;
+  /** Items without an href are not built yet. */
+  href?: string;
+  /** Hidden from users who lack this permission. */
+  permission: string;
+};
+
+const SECTIONS: { title: string; items: NavItem[] }[] = [
+  {
+    title: "Clinic",
+    items: [
+      { label: "Patients", permission: "patient.view" },
+      { label: "Schedule", permission: "schedule.view" },
+    ],
+  },
+  {
+    title: "Admin",
+    items: [
+      { label: "Staff & Permissions", href: "/admin/staff", permission: "users.manage" },
+      { label: "Audit Logs", permission: "audit.view" },
+    ],
+  },
+];
+
+export function Sidebar({ organizationName, permissions }: { organizationName: string; permissions: string[] }) {
+  const pathname = usePathname();
+  const sections = SECTIONS.map(({ title, items }) => ({
+    title,
+    items: items.filter((item) => permissions.includes(item.permission)),
+  })).filter(({ items }) => items.length > 0);
+
+  return (
+    <>
+      <div className="px-5 py-5">
+        <p className="font-semibold text-slate-900">{organizationName}</p>
+        <p className="text-xs text-slate-500">NextGen PMS</p>
+      </div>
+      <nav aria-label="Main" className="space-y-5 px-3 pb-5">
+        {sections.map(({ title, items }) => (
+          <div key={title}>
+            <p className="px-2 pb-1 text-xs font-medium text-slate-500">{title}</p>
+            <ul className="space-y-0.5">
+              {items.map(({ label, href }) => {
+                const isActive = href !== undefined && (pathname === href || pathname.startsWith(`${href}/`));
+                return (
+                  <li key={label}>
+                    {href ? (
+                      <Link
+                        href={href}
+                        aria-current={isActive ? "page" : undefined}
+                        className={`block rounded-md px-2 py-2 text-sm font-medium ${
+                          isActive ? "bg-teal-50 text-teal-800" : "text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        {label}
+                      </Link>
+                    ) : (
+                      <span className="flex items-center justify-between px-2 py-2 text-sm text-slate-500">
+                        {label}
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">Soon</span>
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </nav>
+    </>
+  );
+}

@@ -12,3 +12,6 @@
 - [x] Idempotent seed (`prisma/seed.ts`, `npx prisma db seed`): `Demo Clinic LLC` + `Main Clinic - McKinney`, 11 permissions in 5 categories, 4 system roles (Clinic Admin, Provider, Receptionist, Biller), 4 staff users, and a sample `GRANT billing.view` override for the Receptionist with its `PERMISSION_CHANGE` audit entry.
 - [x] Backend helpers: Prisma client singleton (`src/lib/prisma.ts`), dev auth bypass + effective permissions + `requirePermission` (`src/lib/auth.ts`), and append-only audit writer (`src/lib/audit.ts`).
 - [x] **Phase 1 complete: Database & Core Auth/Audit Helpers.**
+- [x] App shell (`app/(app)/layout.tsx`): sidebar filtered by the user's permissions, with `Patients`, `Schedule` and `Audit Logs` marked "Soon", and a dev-only role switcher banner using the `dev_user_email` cookie.
+- [x] Staff & Permissions (`/admin/staff`, `/admin/staff/[userId]`): checkbox grid by category that saves a `GRANT`, a `REVOKE` or a reset to inherited on each click. The change and its `PERMISSION_CHANGE` audit entry are saved in one transaction (`src/lib/staff.ts`). Requires `users.manage`; admins cannot remove their own `users.manage`.
+- [x] **Phase 2A complete: Admin Shell & Staff Permission Checkboxes.**

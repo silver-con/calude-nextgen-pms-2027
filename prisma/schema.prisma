@@ -126,12 +126,18 @@ enum EncounterStatus {
   AMENDED
 }
 
+/// PENDING_ELIGIBILITY and AWAITING_PAYMENT are for telehealth visits only.
 enum AppointmentStatus {
+  PENDING_ELIGIBILITY
+  AWAITING_PAYMENT
   SCHEDULED
   CONFIRMED
   CHECKED_IN
   IN_ROOM
+  READY_FOR_PROVIDER
   WITH_PROVIDER
+  NEEDS_PROCEDURE
+  PROCEDURE_DONE
   COMPLETED
   NO_SHOW
   CANCELLED
@@ -205,6 +211,53 @@ enum PrescriptionStatus {
   DISCONTINUED
 }
 
+enum RoomType {
+  EXAM
+  PROCEDURE
+  TRIAGE
+}
+
+enum EncounterTaskType {
+  PROCEDURE
+  INJECTION
+  LAB_DRAW
+  VITALS_RECHECK
+  PATIENT_EDUCATION
+}
+
+enum TaskPriority {
+  ROUTINE
+  STAT
+}
+
+enum EncounterTaskStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum FrontDeskPaymentType {
+  COPAY
+  PREVIOUS_BALANCE
+  TELEHEALTH_ADVANCE
+  SELF_PAY_DEPOSIT
+}
+
+enum FrontDeskPaymentMethod {
+  CARD
+  CASH
+  CHECK
+  ONLINE_PAYMENT_LINK
+}
+
+enum FrontDeskPaymentStatus {
+  PENDING_LINK
+  PAID
+  FAILED
+  REFUNDED
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -261,6 +314,9 @@ model Organization {
   prescriptions         Prescription[]
   patientDocuments      PatientDocument[]
   priorAuthorizations   PriorAuthorization[]
+  clinicRooms           ClinicRoom[]
+  encounterTasks        EncounterTask[]
+  frontDeskPayments     FrontDeskPayment[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -294,6 +350,7 @@ model ClinicLocation {
   superbills    Superbill[]
   labOrders     LabOrder[]
   prescriptions Prescription[]
+  rooms         ClinicRoom[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -361,13 +418,17 @@ model User {
   documentsReviewed       PatientDocument[]        @relation("DocumentReviewedBy")
   priorAuthsOrdered       PriorAuthorization[]     @relation("PriorAuthOrderingProvider")
   priorAuthsCreated       PriorAuthorization[]     @relation("PriorAuthCreatedBy")
+  tasksOrdered            EncounterTask[]          @relation("TaskOrderedBy")
+  tasksAssigned           EncounterTask[]          @relation("TaskAssignedNurse")
+  tasksCompleted          EncounterTask[]          @relation("TaskCompletedBy")
+  frontDeskPayments       FrontDeskPayment[]       @relation("FrontDeskPaymentRecordedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
   @@index([organizationId, roleId])
 }
 
-/// Base role template per organization (Clinic Admin, Provider, Receptionist, Biller).
+/// Base role template per organization (Clinic Admin, Provider, Nurse, Receptionist, Biller).
 model Role {
   id             String    @id @default(uuid(7)) @db.Uuid
   organizationId String    @db.Uuid
@@ -580,6 +641,8 @@ model Patient {
   prescriptions       Prescription[]
   documents           PatientDocument[]
   priorAuthorizations PriorAuthorization[]
+  encounterTasks      EncounterTask[]
+  frontDeskPayments   FrontDeskPayment[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -822,6 +885,7 @@ model Encounter {
   labOrders     LabOrder[]
   prescriptions Prescription[]
   documents     PatientDocument[]
+  tasks         EncounterTask[]
 
   @@unique([organizationId, id])
   /// Target for Appointment's link, so a note and its appointment share a patient.
@@ -922,7 +986,10 @@ model Appointment {
   durationMinutes Int       @db.SmallInt
   visitType       VisitType
   reasonForVisit  String    @db.VarChar(500)
-  /// e.g. "Exam 1", "Telehealth".
+  /// The visit's room. Required from IN_ROOM on, except for telehealth (trigger).
+  roomId          String?   @db.Uuid
+  /// With a room, its name when it was assigned (set by a trigger). Without
+  /// one, free text.
   roomNumber      String?   @db.VarChar(50)
 
   status             AppointmentStatus @default(SCHEDULED)
@@ -938,19 +1005,25 @@ model Appointment {
   updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
   deletedAt       DateTime? @db.Timestamptz(6)
 
-  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  patient      Patient        @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
-  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
-  provider     User           @relation("AppointmentProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
-  createdBy    User           @relation("AppointmentCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient            @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  location     ClinicLocation     @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  provider     User               @relation("AppointmentProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  createdBy    User               @relation("AppointmentCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
   /// Includes patientId, so the note must belong to the same patient.
-  encounter    Encounter?     @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  encounter    Encounter?         @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  /// Includes locationId, so the room must be at the visit's location.
+  room         ClinicRoom?        @relation(fields: [organizationId, locationId, roomId], references: [organizationId, locationId, id], onDelete: Restrict)
+  payments     FrontDeskPayment[]
 
   @@unique([organizationId, id])
+  /// Target for FrontDeskPayment's link, so a payment and its visit share a patient.
+  @@unique([organizationId, patientId, id])
   @@unique([organizationId, patientId, encounterId])
   @@index([organizationId, locationId, startTime])
   @@index([organizationId, providerId, startTime])
   @@index([organizationId, patientId, startTime(sort: Desc)])
+  @@index([organizationId, roomId, startTime])
 }
 
 /// Weekly availability template. Use two rows for a day with a lunch break.
@@ -1115,8 +1188,11 @@ model Superbill {
   diagnoses          SuperbillDiagnosis[]
   lineItems          SuperbillLineItem[]
   transactions       BillingTransaction[]
+  frontDeskPayments  FrontDeskPayment[]
 
   @@unique([organizationId, id])
+  /// Target for FrontDeskPayment's link, so a payment and its claim share a patient.
+  @@unique([organizationId, patientId, id])
   @@unique([organizationId, claimNumber])
   @@index([organizationId, encounterId])
   @@index([organizationId, status, createdAt(sort: Desc)])
@@ -1197,16 +1273,20 @@ model BillingTransaction {
   /// Set when this row cancels an earlier one entered in error. Same source,
   /// type and amount as the original, counted with the opposite sign.
   reversesTransactionId String?                  @db.Uuid
+  /// Set when this row posts a front-desk payment to the claim. A trigger then
+  /// sets the payment's superbillId, and clears it if this row is reversed.
+  frontDeskPaymentId    String?                  @db.Uuid
   recordedByUserId      String                   @db.Uuid
   /// Set by the database, so it cannot be backdated.
   createdAt             DateTime                 @default(now()) @db.Timestamptz(6)
 
-  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  superbill    Superbill           @relation(fields: [organizationId, superbillId], references: [organizationId, id], onDelete: Restrict)
-  recordedBy   User                @relation("BillingTransactionRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  organization     Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  superbill        Superbill           @relation(fields: [organizationId, superbillId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy       User                @relation("BillingTransactionRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
   /// Includes superbillId, so a reversal stays on the same claim.
-  reverses     BillingTransaction? @relation("TransactionReversal", fields: [organizationId, superbillId, reversesTransactionId], references: [organizationId, superbillId, id], onDelete: Restrict)
-  reversedBy   BillingTransaction? @relation("TransactionReversal")
+  reverses         BillingTransaction? @relation("TransactionReversal", fields: [organizationId, superbillId, reversesTransactionId], references: [organizationId, superbillId, id], onDelete: Restrict)
+  reversedBy       BillingTransaction? @relation("TransactionReversal")
+  frontDeskPayment FrontDeskPayment?   @relation(fields: [organizationId, frontDeskPaymentId], references: [organizationId, id], onDelete: Restrict)
 
   @@unique([organizationId, id])
   @@unique([organizationId, superbillId, id])
@@ -1214,6 +1294,7 @@ model BillingTransaction {
   @@unique([organizationId, superbillId, reversesTransactionId])
   @@index([organizationId, superbillId, createdAt])
   @@index([organizationId, transactionDate])
+  @@index([organizationId, frontDeskPaymentId])
 }
 
 // ─────────────────────────────────────────────
@@ -1600,4 +1681,122 @@ model PriorAuthorization {
   @@index([organizationId, patientId, createdAt(sort: Desc)])
   @@index([organizationId, patientInsuranceId])
   @@index([organizationId, status, expirationDate])
+}
+
+// ─────────────────────────────────────────────
+// 12. Clinical flow: rooms, task handoff, front-desk payments
+// ─────────────────────────────────────────────
+// All three tables are soft-delete only (hard DELETE/TRUNCATE blocked by
+// triggers). CHECKs, partial unique indexes and triggers live in the
+// migration SQL.
+
+/// Exam, procedure or triage room at one physical location.
+model ClinicRoom {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  /// Never changes: a room stays at its location.
+  locationId     String    @db.Uuid
+  /// e.g. "Exam 1". Unique among the location's live rooms, ignoring case
+  /// (partial unique index).
+  name           String    @db.VarChar(50)
+  roomType       RoomType  @default(EXAM)
+  isActive       Boolean   @default(true)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  appointments Appointment[]
+
+  @@unique([organizationId, id])
+  /// Target for Appointment's link, so a visit uses only its own location's rooms.
+  @@unique([organizationId, locationId, id])
+}
+
+/// Work a provider hands to a nurse during a visit. An open task (PENDING or
+/// IN_PROGRESS) stops the visit's note from being signed.
+model EncounterTask {
+  id                String              @id @default(uuid(7)) @db.Uuid
+  organizationId    String              @db.Uuid
+  encounterId       String              @db.Uuid
+  patientId         String              @db.Uuid
+  orderedByUserId   String              @db.Uuid
+  /// Null: any nurse can take it.
+  assignedNurseId   String?             @db.Uuid
+  taskType          EncounterTaskType
+  /// e.g. "12-Lead EKG", "Albuterol Nebulizer Treatment".
+  title             String              @db.VarChar(200)
+  instructions      String?             @db.VarChar(1000)
+  priority          TaskPriority        @default(ROUTINE)
+  status            EncounterTaskStatus @default(PENDING)
+  completionNotes   String?             @db.VarChar(1000)
+  /// Both set only while status = COMPLETED (CHECK).
+  completedAt       DateTime?           @db.Timestamptz(6)
+  completedByUserId String?             @db.Uuid
+  createdAt         DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime            @updatedAt @db.Timestamptz(6)
+  /// Cancelled tasks only (CHECK).
+  deletedAt         DateTime?           @db.Timestamptz(6)
+
+  organization  Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient       Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the task and the note share a patient.
+  encounter     Encounter    @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  orderedBy     User         @relation("TaskOrderedBy", fields: [organizationId, orderedByUserId], references: [organizationId, id], onDelete: Restrict)
+  assignedNurse User?        @relation("TaskAssignedNurse", fields: [organizationId, assignedNurseId], references: [organizationId, id], onDelete: Restrict)
+  completedBy   User?        @relation("TaskCompletedBy", fields: [organizationId, completedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, status, createdAt])
+  @@index([organizationId, assignedNurseId, status])
+}
+
+/// Money collected from a patient, or asked for with a payment link, before a
+/// claim exists. It reaches a claim's balance only through a BillingTransaction.
+model FrontDeskPayment {
+  id                   String                 @id @default(uuid(7)) @db.Uuid
+  organizationId       String                 @db.Uuid
+  patientId            String                 @db.Uuid
+  /// Required for TELEHEALTH_ADVANCE (CHECK).
+  appointmentId        String?                @db.Uuid
+  /// Set and cleared only by a trigger, when the payment is posted to a claim
+  /// or that posting is reversed.
+  superbillId          String?                @db.Uuid
+  paymentType          FrontDeskPaymentType
+  paymentMethod        FrontDeskPaymentMethod
+  /// Always above 0. Never changes.
+  amountCents          Int
+  /// No default: a link starts as PENDING_LINK, money in hand as PAID.
+  status               FrontDeskPaymentStatus
+  /// Random, holds no patient details. Only for ONLINE_PAYMENT_LINK. Unique
+  /// across all clinics, because the patient's link has no signed-in user.
+  paymentLinkToken     String?                @unique @db.VarChar(64)
+  paymentLinkExpiresAt DateTime?              @db.Timestamptz(6)
+  /// Gateway payment ID, or a check or terminal receipt number. Never a card number.
+  externalReference    String?                @db.VarChar(255)
+  /// Set once paid, and kept after a refund.
+  paidAt               DateTime?              @db.Timestamptz(6)
+  /// Who took the payment or created the link.
+  recordedByUserId     String                 @db.Uuid
+  createdAt            DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime               @updatedAt @db.Timestamptz(6)
+  /// Withdrawn links only (PENDING_LINK or FAILED). Money received is never hidden.
+  deletedAt            DateTime?              @db.Timestamptz(6)
+
+  organization        Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient             Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Both include patientId, so the visit and claim must be this patient's.
+  appointment         Appointment?         @relation(fields: [organizationId, patientId, appointmentId], references: [organizationId, patientId, id], onDelete: Restrict)
+  superbill           Superbill?           @relation(fields: [organizationId, patientId, superbillId], references: [organizationId, patientId, id], onDelete: Restrict)
+  recordedBy          User                 @relation("FrontDeskPaymentRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  billingTransactions BillingTransaction[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, appointmentId])
+  @@index([organizationId, superbillId])
+  @@index([organizationId, status, createdAt(sort: Desc)])
 }

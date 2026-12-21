@@ -51,7 +51,7 @@ async function loadToday(organizationId: string) {
     },
   });
   return {
-    arrived: rows.filter(({ status }) => status === "CHECKED_IN" || status === "IN_ROOM").length,
+    arrived: rows.filter(({ status }) => ["CHECKED_IN", "IN_ROOM", "READY_FOR_PROVIDER"].includes(status)).length,
     appointments: rows.map(({ patient, provider, locationId, startTime, ...row }) => ({
       ...row,
       startTime: startTime.toISOString(),

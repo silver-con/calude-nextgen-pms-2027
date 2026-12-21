@@ -14,6 +14,7 @@ import {
   editMode,
   formatLocalTime,
   formatTime,
+  needsRoom,
   NEXT_STEP,
   previousStatus,
   type SavedDay,
@@ -22,6 +23,7 @@ import {
   type ScheduleQuery,
   type SlotWarnings,
   type StatusChange,
+  TELEHEALTH_PRE_VISIT,
 } from "./appointment-format";
 import type { BookingInput, DetailsInput, RescheduleInput, SlotInput } from "./appointment-input";
 import { recordAuditLog } from "./audit";
@@ -322,6 +324,9 @@ async function withOverlapCheck<T>(target: () => Overlap | null, save: () => Pro
     return await save();
   } catch (error) {
     const text = errorText(error);
+    if (text.includes("has an unpaid payment link")) {
+      throw new ClinicalInputError("This telehealth visit can't be confirmed until its payment link is paid or withdrawn.");
+    }
     // Two people booking the same moment can also end as a deadlock or write conflict.
     if (/P2034|40P01/.test(text)) {
       throw new ClinicalInputError("Someone else was saving at the same moment. Please try again.");
@@ -405,6 +410,48 @@ async function lockAppointment(tx: Tx, session: Session, id: string): Promise<Ap
   return current;
 }
 
+// ─── Rooms ──────────────────────────────────────────────────
+
+/**
+ * Matches the typed room to one of the location's active rooms. The database
+ * then keeps roomNumber as the room's name. Text that matches no room is kept
+ * until the visit needs a real one.
+ */
+async function resolveRoom(
+  tx: Tx,
+  organizationId: string,
+  visit: Pick<Appointment, "locationId" | "visitType" | "roomNumber" | "status">,
+  current?: Appointment,
+): Promise<{ roomId: string | null; roomNumber: string | null }> {
+  const { locationId, roomNumber } = visit;
+  // Unchanged: keep the link, even if the room was renamed or turned off since.
+  if (current?.roomId && current.locationId === locationId && current.roomNumber === roomNumber) {
+    return { roomId: current.roomId, roomNumber };
+  }
+  const rooms = await tx.clinicRoom.findMany({
+    where: { organizationId, locationId, isActive: true, deletedAt: null },
+    orderBy: [{ name: "asc" }, { id: "asc" }],
+    select: { id: true, name: true },
+  });
+  const typed = roomNumber?.trim().toLowerCase();
+  const room = typed ? rooms.find(({ name }) => name.trim().toLowerCase() === typed) : undefined;
+  if (room) return { roomId: room.id, roomNumber: room.name };
+  if (needsRoom(visit.status) && !(await isTelehealth(tx, organizationId, visit))) {
+    const names = rooms.map(({ name }) => name).join(", ");
+    throw new ClinicalInputError(
+      names ? `Assign one of this location's rooms first: ${names}.` : "This location has no active rooms.",
+      "roomNumber",
+    );
+  }
+  return { roomId: null, roomNumber };
+}
+
+/** The same rule as the database: the visit type or the location is telehealth. */
+async function isTelehealth(tx: Tx, organizationId: string, visit: Pick<Appointment, "locationId" | "visitType">) {
+  if (visit.visitType === "TELEHEALTH") return true;
+  return (await tx.clinicLocation.count({ where: { organizationId, id: visit.locationId, type: "TELEHEALTH" } })) > 0;
+}
+
 type AuditedFields = Pick<
   Appointment,
   | "providerId"
@@ -414,6 +461,7 @@ type AuditedFields = Pick<
   | "durationMinutes"
   | "visitType"
   | "reasonForVisit"
+  | "roomId"
   | "roomNumber"
   | "status"
   | "checkedInAt"
@@ -429,6 +477,7 @@ const snapshot = (row: AuditedFields) => ({
   durationMinutes: row.durationMinutes,
   visitType: row.visitType,
   reasonForVisit: row.reasonForVisit,
+  roomId: row.roomId,
   roomNumber: row.roomNumber,
   status: row.status,
   checkedInAt: row.checkedInAt?.toISOString() ?? null,
@@ -468,8 +517,9 @@ export async function bookAppointment(session: Session, input: BookingInput) {
         });
         if (!patient) throw new ClinicalInputError("Choose an active patient from the search results.", "patientId");
 
+        const room = await resolveRoom(tx, organizationId, { ...fields, status: "SCHEDULED" });
         const row = await tx.appointment.create({
-          data: { organizationId, patientId, ...fields, startTime, endTime, createdByUserId: session.userId },
+          data: { organizationId, patientId, ...fields, ...room, startTime, endTime, createdByUserId: session.userId },
         });
         await audit(tx, session, "CREATE", RESOURCE, row.id, { before: null, after: { patientId, ...snapshot(row) } });
         return {
@@ -513,7 +563,14 @@ export async function rescheduleAppointment(
         await requireLocation(tx, session, input.locationId);
         await holdLocation(tx, organizationId, input, startTime);
         await checkHeader(tx, organizationId, input, current);
-        await applyChange(tx, session, current, { ...fields, startTime, endTime });
+        if (TELEHEALTH_PRE_VISIT.includes(current.status) && !(await isTelehealth(tx, organizationId, fields))) {
+          throw new ClinicalInputError(
+            "This visit is waiting for eligibility or payment, so it must stay a telehealth visit.",
+            "visitType",
+          );
+        }
+        const room = await resolveRoom(tx, organizationId, { ...fields, status: current.status }, current);
+        await applyChange(tx, session, current, { ...fields, ...room, startTime, endTime });
         return { savedDate: input.date, notice: "Appointment updated." };
       }),
   );
@@ -528,7 +585,8 @@ export async function updateDetails(session: Session, id: string, expectedUpdate
     if (editMode(current.status) === null) {
       throw new ClinicalInputError("This visit is closed. Undo its status first to change it.");
     }
-    await applyChange(tx, session, current, input);
+    const room = await resolveRoom(tx, session.organizationId, { ...current, roomNumber: input.roomNumber }, current);
+    await applyChange(tx, session, current, { ...input, ...room });
   });
 }
 
@@ -577,7 +635,12 @@ export async function changeStatus(
         const { patientId, providerId, startTime, endTime } = current;
         overlap = { organizationId, id, patientId, providerId, startTime, endTime, timeZone };
         checkCurrent(current, expectedUpdatedAt);
-        await applyChange(tx, session, current, statusUpdate(current, change, reason));
+        const update = statusUpdate(current, change, reason);
+        // The Room step links the room typed earlier, or asks for one.
+        const room = needsRoom(update.status ?? current.status)
+          ? await resolveRoom(tx, organizationId, { ...current, ...update }, current)
+          : {};
+        await applyChange(tx, session, current, { ...update, ...room });
       }),
   );
 }

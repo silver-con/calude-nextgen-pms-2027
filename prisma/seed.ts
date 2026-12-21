@@ -6,14 +6,14 @@
 // if never changed, are retired in favor of the two-location ones. Everything runs in one transaction, so a failed run
 // leaves nothing behind. All people and identifiers are fictional.
 import "dotenv/config";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import type { Prisma } from "../app/generated/prisma/client";
 import { localDateTimeIn, zonedTimeToUtc } from "../src/lib/clinical-input";
-import { FEE_SCHEDULE, PERMISSIONS, PLATFORM_NAME, PLATFORM_ROLE, PLATFORM_ROLES, ROLES } from "../src/lib/clinic-defaults";
+import { FEE_SCHEDULE, PERMISSIONS, PLATFORM_NAME, PLATFORM_ROLE, PLATFORM_ROLES, ROLES, STARTER_ROOMS } from "../src/lib/clinic-defaults";
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -54,6 +54,7 @@ const LOCATION_HOURS = Array.from({ length: 7 }, (_, dayOfWeek) =>
 const ROLE_USERS: Record<(typeof ROLES)[number]["name"], { firstName: string; lastName: string; email: string }> = {
   "Clinic Admin": { firstName: "Maria", lastName: "Gonzalez", email: "maria.gonzalez@democlinic.local" },
   Provider: { firstName: "James", lastName: "Patel", email: "james.patel@democlinic.local" },
+  Nurse: { firstName: "Carlos", lastName: "Rivera, RN", email: "nurse@democlinic.local" },
   Receptionist: { firstName: "Emily", lastName: "Carter", email: "emily.carter@democlinic.local" },
   Biller: { firstName: "David", lastName: "Nguyen", email: "david.nguyen@democlinic.local" },
 };
@@ -752,6 +753,44 @@ const APPOINTMENTS: Record<string, SeedAppointment> = {
     status: "SCHEDULED",
   },
 };
+
+// Sample front-desk work for Sofia Ramirez. The task is open on her draft note
+// from December 18, so that note cannot be signed until the task is closed.
+const SAMPLE_TASK = {
+  patient: { firstName: "Sofia", lastName: "Ramirez" },
+  encounterDate: at("2026-12-18T15:30:00Z"),
+  data: {
+    taskType: "VITALS_RECHECK",
+    title: "Repeat blood pressure",
+    instructions: "Seat the patient quietly for 5 minutes, then take the blood pressure in both arms.",
+    priority: "ROUTINE",
+  },
+} as const;
+const SAMPLE_COPAY = {
+  paymentType: "COPAY",
+  paymentMethod: "CARD",
+  amountCents: 30_00,
+  status: "PAID",
+  externalReference: "TERMINAL-DEMO-0001",
+} as const;
+// A telehealth follow-up with Dr. Chen on the first Monday, Wednesday or Friday
+// at least a week after the seed first runs, waiting for its payment link.
+const SAMPLE_TELEHEALTH = {
+  days: [1, 3, 5],
+  time: "09:00",
+  appointment: {
+    durationMinutes: 20,
+    visitType: "TELEHEALTH",
+    reasonForVisit: "Video follow-up of recurrent headaches",
+    status: "AWAITING_PAYMENT",
+  },
+  payment: {
+    paymentType: "TELEHEALTH_ADVANCE",
+    paymentMethod: "ONLINE_PAYMENT_LINK",
+    amountCents: 30_00,
+    status: "PENDING_LINK",
+  },
+} as const;
 
 // Claim for Robert Thompson's signed December 1 encounter. Charges are $405.00
 // (165 + 140 + 4 x 25). With a made-up Medicare allowed amount of $198.00,
@@ -1531,6 +1570,20 @@ async function seed(prisma: PrismaClient) {
         }
       }
 
+      // Starter rooms for every physical location that has never had any.
+      // Clinics that existed before rooms got theirs from the migration.
+      const roomless = await tx.clinicLocation.findMany({
+        where: { organizationId, type: "PHYSICAL", deletedAt: null, rooms: { none: {} } },
+        orderBy: { id: "asc" },
+        select: { id: true },
+      });
+      for (const { id: roomLocationId } of roomless) {
+        for (const room of STARTER_ROOMS) {
+          const row = await tx.clinicRoom.create({ data: { ...room, organizationId, locationId: roomLocationId } });
+          await auditScheduling("ClinicRoom", row.id, "Clinic Admin", { locationId: roomLocationId, ...room, isActive: true });
+        }
+      }
+
       // Weekly provider hours, added only while the provider has no rules at
       // all, so hours changed later in the app are left alone.
       const expandHours = (hours: SeedHours[]) =>
@@ -1610,9 +1663,16 @@ async function seed(prisma: PrismaClient) {
             })
           : null;
         const startTime = clinicTime(dayOffset, time, timezone);
+        const room = details.roomNumber
+          ? await tx.clinicRoom.findFirst({
+              where: { organizationId, locationId, name: details.roomNumber, isActive: true, deletedAt: null },
+              select: { id: true },
+            })
+          : null;
         const row = await tx.appointment.create({
           data: {
             ...details,
+            roomId: room?.id ?? null,
             ...scope,
             locationId,
             providerId,
@@ -1634,6 +1694,97 @@ async function seed(prisma: PrismaClient) {
           checkedInAt: row.checkedInAt?.toISOString() ?? null,
           encounterId: row.encounterId,
         });
+      }
+
+      // Sample nurse task, added only while the clinic has no tasks and the
+      // note is still a draft.
+      const taskNote = await tx.encounter.findFirst({
+        where: { organizationId, encounterDate: SAMPLE_TASK.encounterDate, status: "DRAFT", deletedAt: null, patient: SAMPLE_TASK.patient },
+        select: { id: true, patientId: true },
+      });
+      if (taskNote && (await tx.encounterTask.count({ where: { organizationId } })) === 0) {
+        const nurseId = getOrThrow(userIds, "Nurse");
+        const task = {
+          ...SAMPLE_TASK.data,
+          encounterId: taskNote.id,
+          patientId: taskNote.patientId,
+          orderedByUserId: providerId,
+          assignedNurseId: nurseId,
+        };
+        const row = await tx.encounterTask.create({ data: { ...task, organizationId } });
+        await auditScheduling("EncounterTask", row.id, "Provider", { ...task, status: row.status });
+      }
+
+      // Sample payments, added only while the clinic has none. The link's token
+      // is random and is never written to the audit log.
+      const payer = await tx.patient.findFirst({
+        where: { organizationId, ...SAMPLE_TASK.patient, deletedAt: null },
+        orderBy: { mrn: "asc" },
+        select: { id: true },
+      });
+      if (payer && (await tx.frontDeskPayment.count({ where: { organizationId } })) === 0) {
+        const patientId = payer.id;
+        const visit = await tx.appointment.findFirst({
+          where: { organizationId, patientId, checkedInAt: { not: null }, deletedAt: null },
+          orderBy: { startTime: "asc" },
+          select: { id: true, checkedInAt: true },
+        });
+        if (visit) {
+          const copay = { ...SAMPLE_COPAY, patientId, appointmentId: visit.id };
+          const row = await tx.frontDeskPayment.create({
+            data: { ...copay, organizationId, paidAt: visit.checkedInAt, recordedByUserId: receptionistId },
+          });
+          await auditScheduling("FrontDeskPayment", row.id, "Receptionist", {
+            ...copay,
+            paidAt: row.paidAt?.toISOString() ?? null,
+          });
+        }
+
+        const { days, time, appointment, payment } = SAMPLE_TELEHEALTH;
+        const offset = [7, 8, 9].find((ahead) => {
+          const localDate = localDateTimeIn(timezone, clinicTime(ahead, time, timezone)).slice(0, 10);
+          const weekday = new Date(`${localDate}T00:00:00Z`).getUTCDay();
+          return days.some((day) => day === weekday);
+        })!;
+        const startTime = clinicTime(offset, time, timezone);
+        const endTime = new Date(startTime.getTime() + appointment.durationMinutes * 60_000);
+        const taken = await tx.appointment.count({
+          where: {
+            organizationId,
+            deletedAt: null,
+            status: { notIn: ["CANCELLED", "NO_SHOW"] },
+            OR: [{ providerId: secondProviderId }, { patientId }],
+            startTime: { lt: endTime },
+            endTime: { gt: startTime },
+          },
+        });
+        if (taken > 0) {
+          console.log("Skipped the sample telehealth visit: its time is already booked.");
+        } else {
+          const booking = { ...appointment, patientId, providerId: secondProviderId, locationId: telehealthId };
+          const row = await tx.appointment.create({
+            data: { ...booking, organizationId, startTime, endTime, createdByUserId: receptionistId },
+          });
+          await auditScheduling("Appointment", row.id, "Receptionist", {
+            ...booking,
+            startTime: startTime.toISOString(),
+            endTime: endTime.toISOString(),
+          });
+          const link = { ...payment, patientId, appointmentId: row.id };
+          const { id } = await tx.frontDeskPayment.create({
+            data: {
+              ...link,
+              organizationId,
+              paymentLinkToken: randomBytes(32).toString("base64url"),
+              paymentLinkExpiresAt: startTime,
+              recordedByUserId: receptionistId,
+            },
+          });
+          await auditScheduling("FrontDeskPayment", id, "Receptionist", {
+            ...link,
+            paymentLinkExpiresAt: startTime.toISOString(),
+          });
+        }
       }
 
       // Fee schedule. A code already present in any form, even inactive or
@@ -2158,7 +2309,10 @@ async function seed(prisma: PrismaClient) {
         clinicLocationHours: await tx.clinicLocationHours.count({ where }),
         userLocationAccess: await tx.userLocationAccess.count({ where }),
         providerScheduleRules: await tx.providerScheduleRule.count({ where }),
+        clinicRooms: await tx.clinicRoom.count({ where }),
         appointments: await tx.appointment.count({ where }),
+        encounterTasks: await tx.encounterTask.count({ where }),
+        frontDeskPayments: await tx.frontDeskPayment.count({ where }),
         feeScheduleItems: await tx.feeScheduleItem.count({ where }),
         superbills: await tx.superbill.count({ where }),
         superbillDiagnoses: await tx.superbillDiagnosis.count({ where }),

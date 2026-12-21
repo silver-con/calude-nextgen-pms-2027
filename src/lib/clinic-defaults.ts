@@ -1,5 +1,5 @@
 // What every clinic starts with. Used by the seed for the demo clinic and by
-// clinic onboarding, so both get the same permissions, roles and sample fees.
+// clinic onboarding, so both get the same permissions, roles, rooms and sample fees.
 
 /** The software owner's organization, and the role that manages its team. */
 export const PLATFORM_NAME = "NextGen Platform";
@@ -21,17 +21,25 @@ export const PERMISSIONS = [
   { key: "patient.edit", category: "Patients", description: "Create and edit patient records" },
   { key: "schedule.view", category: "Scheduling", description: "View appointment schedules" },
   { key: "schedule.manage", category: "Scheduling", description: "Book, reschedule and cancel appointments" },
+  {
+    key: "rooming.manage",
+    category: "Scheduling",
+    description: "Room patients, move visits through the clinic flow and check eligibility",
+  },
+  { key: "clinical.record", category: "Clinical", description: "Record vitals, allergies and medications" },
+  { key: "tasks.complete", category: "Clinical", description: "Start and complete clinical tasks" },
   { key: "soap.view", category: "Clinical", description: "View SOAP notes" },
   { key: "soap.edit", category: "Clinical", description: "Create and edit SOAP notes" },
   { key: "rx.prescribe", category: "Clinical", description: "Prescribe medications" },
   { key: "billing.view", category: "Billing", description: "View claims, charges and payments" },
   { key: "billing.manage", category: "Billing", description: "Create and manage claims and payments" },
+  { key: "payments.collect", category: "Billing", description: "Take front-desk payments and send payment links" },
   { key: "users.manage", category: "Admin", description: "Manage staff accounts, roles and permissions" },
   { key: "audit.view", category: "Admin", description: "View the HIPAA audit log" },
 ] as const;
 
 export type PermissionKey = (typeof PERMISSIONS)[number]["key"];
-type RoleName = typeof CLINIC_ADMIN_ROLE | "Provider" | "Receptionist" | "Biller";
+type RoleName = typeof CLINIC_ADMIN_ROLE | "Provider" | "Nurse" | "Receptionist" | "Biller";
 
 export const ROLES: { name: RoleName; description: string; permissions: readonly PermissionKey[] }[] = [
   {
@@ -51,19 +59,35 @@ export const ROLES: { name: RoleName; description: string; permissions: readonly
       "soap.edit",
       "rx.prescribe",
       "billing.view",
+      "rooming.manage",
+      "clinical.record",
+      "tasks.complete",
     ],
+  },
+  {
+    // Not soap.edit (writes and amends SOAP notes) or schedule.manage (books and cancels).
+    name: "Nurse",
+    description: "Nurse or medical assistant: rooming, vitals and clinical tasks",
+    permissions: ["patient.view", "schedule.view", "rooming.manage", "clinical.record", "tasks.complete"],
   },
   {
     name: "Receptionist",
     description: "Front desk: patient check-in and scheduling",
-    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage"],
+    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage", "rooming.manage", "payments.collect"],
   },
   {
     name: "Biller",
     description: "Billing and claims",
-    permissions: ["patient.view", "billing.view", "billing.manage"],
+    permissions: ["patient.view", "billing.view", "billing.manage", "payments.collect"],
   },
 ];
+
+/** Every new physical location starts with these. An in-clinic visit needs a room to go past check-in. */
+export const STARTER_ROOMS = [
+  { name: "Exam 1", roomType: "EXAM" },
+  { name: "Exam 2", roomType: "EXAM" },
+  { name: "Procedure Room", roomType: "PROCEDURE" },
+] as const;
 
 /** Last number issued, so the first ones are MRN-000101, CLM-001001, LAB-001001 and RX-001001. */
 export const SEQUENCES = [

@@ -437,6 +437,15 @@ export async function signEncounter(
     if (missing.length > 0) throw new ClinicalInputError(`Fill in before signing: ${missing.join(", ")}.`);
 
     await applyDraft(tx, session, patientId, encounterId, input, expectedUpdatedAt, timeZone);
+    // The database has the final say. Any change to a task locks the note.
+    const openTasks = await tx.encounterTask.count({
+      where: { organizationId, encounterId, deletedAt: null, status: { in: ["PENDING", "IN_PROGRESS"] } },
+    });
+    if (openTasks > 0) {
+      throw new ClinicalInputError(
+        `This note can't be signed yet: ${openTasks} clinical task${openTasks === 1 ? " is" : "s are"} still open. Complete or cancel ${openTasks === 1 ? "it" : "them"} first.`,
+      );
+    }
     const signedAt = new Date();
     await tx.encounter.update({
       where: { organizationId_id: { organizationId, id: encounterId } },

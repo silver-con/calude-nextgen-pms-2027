@@ -8,7 +8,7 @@ import type { Prisma } from "@/app/generated/prisma/client";
 import { errorText } from "./appointments";
 import { recordPlatformAuditLog } from "./audit";
 import { ForbiddenError, getCurrentSession, type Session, UnauthorizedError } from "./auth";
-import { CLINIC_ADMIN_ROLE, FEE_SCHEDULE, PERMISSIONS, ROLES, SEQUENCES } from "./clinic-defaults";
+import { CLINIC_ADMIN_ROLE, FEE_SCHEDULE, PERMISSIONS, ROLES, SEQUENCES, STARTER_ROOMS } from "./clinic-defaults";
 import type { ClinicalErrors } from "./clinical-format";
 import { DEFAULT_HOURS } from "./location-format";
 import type { NewClinicInput } from "./platform-input";
@@ -189,6 +189,9 @@ export async function createClinic(session: Session, { clinic, location, admin }
         })),
       });
 
+      // The first location is always a physical one.
+      await tx.clinicRoom.createMany({ data: STARTER_ROOMS.map((room) => ({ ...room, organizationId, locationId })) });
+
       const permissions = await tx.permission.createManyAndReturn({
         data: PERMISSIONS.map((permission) => ({ ...permission, organizationId })),
         select: { id: true, key: true },
@@ -231,7 +234,7 @@ export async function createClinic(session: Session, { clinic, location, admin }
             after: {
               ...clinic,
               isActive: true,
-              firstLocation: { id: locationId, ...location, hours: "Monday to Friday 08:00-18:00" },
+              firstLocation: { id: locationId, ...location, hours: "Monday to Friday 08:00-18:00", rooms: STARTER_ROOMS.map(({ name }) => name) },
               clinicAdmin: { id: adminId, ...admin },
               permissions: PERMISSIONS.map(({ key }) => key),
               roles: ROLES.map(({ name }) => name),

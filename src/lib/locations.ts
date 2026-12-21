@@ -7,6 +7,7 @@ import "server-only";
 import type { ClinicLocation, Prisma } from "@/app/generated/prisma/client";
 import { ForbiddenError, getEffectivePermissions, type Session } from "./auth";
 import { audit, diff } from "./clinical";
+import { STARTER_ROOMS } from "./clinic-defaults";
 import type { ClinicalErrors } from "./clinical-format";
 import { errorText } from "./appointments";
 import {
@@ -199,6 +200,16 @@ const hoursSnapshot = (locationId: string, dayOfWeek: number, data: ReturnType<t
   closeTimeLocal: data.closeTimeLocal,
 });
 
+/** A physical location with no rooms gets the starter ones, so its visits can be roomed. */
+async function addStarterRooms(tx: Tx, session: Session, locationId: string) {
+  const { organizationId } = session;
+  if ((await tx.clinicRoom.count({ where: { organizationId, locationId, deletedAt: null } })) > 0) return;
+  for (const room of STARTER_ROOMS) {
+    const { id } = await tx.clinicRoom.create({ data: { ...room, organizationId, locationId } });
+    await audit(tx, session, "CREATE", "ClinicRoom", id, { before: null, after: { locationId, ...room, isActive: true } });
+  }
+}
+
 /** Creates a location with its week. Returns the new id. */
 export async function createLocation(session: Session, fields: LocationFields, hours: HoursDay[]): Promise<string> {
   const { organizationId } = session;
@@ -214,6 +225,7 @@ export async function createLocation(session: Session, fields: LocationFields, h
       });
       await audit(tx, session, "CREATE", HOURS, id, { before: null, after: hoursSnapshot(row.id, day.dayOfWeek, data) });
     }
+    if (row.type === "PHYSICAL") await addStarterRooms(tx, session, row.id);
     return row.id;
   });
 }
@@ -263,6 +275,7 @@ export async function updateLocation(session: Session, id: string, expectedUpdat
     if (keys.length === 0) return;
     await tx.clinicLocation.update({ where: { organizationId_id: { organizationId, id } }, data: fields });
     await audit(tx, session, "UPDATE", "ClinicLocation", id, changes);
+    if (keys.includes("type") && fields.type === "PHYSICAL") await addStarterRooms(tx, session, id);
   });
 }
 

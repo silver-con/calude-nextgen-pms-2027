@@ -13,6 +13,8 @@ import {
 } from "@/app/(app)/schedule/actions";
 import {
   type AppointmentItem,
+  canCheckIn,
+  CLOSED_STATUSES,
   formatLocalTime,
   formatLongDate,
   type LocationOption,
@@ -28,10 +30,23 @@ import type { Option } from "@/src/lib/encounter-format";
 import { AppointmentCard } from "./appointment-card";
 import { AppointmentDrawer, type DrawerValues } from "./appointment-drawer";
 import { CancelDialog } from "./cancel-dialog";
+import { CheckInDialog } from "./check-in-dialog";
 import { PaymentDrawer } from "./payment-drawer";
 import { ScheduleControls } from "./schedule-controls";
 
-type Open = { kind: "book" } | { kind: "edit" | "cancel" | "collect"; appointment: AppointmentItem } | null;
+type Open = { kind: "book" } | { kind: "edit" | "cancel" | "collect" | "check-in"; appointment: AppointmentItem } | null;
+
+/** Today's list by what happens next. Empty groups are left out. */
+function groupToday(appointments: AppointmentItem[]) {
+  const group = ({ status, isTelehealth }: AppointmentItem) => {
+    if (CLOSED_STATUSES.includes(status)) return "Finished";
+    if (isTelehealth) return "Telehealth";
+    return canCheckIn(status, isTelehealth) ? "Standby" : "In Clinic";
+  };
+  return ["Standby", "Telehealth", "In Clinic", "Finished"]
+    .map((title) => ({ title, items: appointments.filter((item) => group(item) === title) }))
+    .filter(({ items }) => items.length > 0);
+}
 
 /** The day's list. Saves update it in place, so they never record another VIEW. */
 export function ScheduleWorkspace({
@@ -148,8 +163,13 @@ export function ScheduleWorkspace({
           ) : (
             <span className="font-semibold text-slate-800">View only.</span>
           )}{" "}
-          Booking and check-in need the{" "}
-          <code className="rounded bg-slate-100 px-1">schedule.manage</code> permission.
+          Booking needs the <code className="rounded bg-slate-100 px-1">schedule.manage</code> permission.
+        </p>
+      )}
+      {access.canManage && !access.canCheckIn && (
+        <p className="mb-4 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
+          The front desk checks patients in. It also needs the{" "}
+          <code className="rounded bg-slate-100 px-1">payments.collect</code> permission.
         </p>
       )}
       <div role="status">
@@ -193,33 +213,45 @@ export function ScheduleWorkspace({
             No appointments on this day{(query.providerId || query.locationId) && " for these filters"}.
           </p>
         ) : (
-          <ul className="mt-4 divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white">
-            {day.appointments.map((appointment) => (
-              <AppointmentCard
-                key={appointment.id}
-                appointment={appointment}
-                access={access}
-                busy={pending}
-                error={error?.id === appointment.id ? error.text : null}
-                onChange={(change, roomId) => changeStatus(appointment, change, undefined, roomId)}
-                onChangeRoom={(roomId) =>
-                  save(appointment.id, () => changeRoomAction(query, appointment.id, appointment.updatedAt, roomId))
-                }
-                onVerify={(formData) =>
-                  verifyEligibilityAction(query, appointment.id, appointment.updatedAt, formData)
-                }
-                onVerified={saved}
-                onCollect={() => setOpen({ kind: "collect", appointment })}
-                onWithdraw={() =>
-                  save(appointment.id, () => withdrawLinkAction(query, appointment.id, appointment.updatedAt))
-                }
-                onSimulate={() => save(appointment.id, () => simulatePaymentAction(query, appointment.id))}
-                onEdit={() => setOpen({ kind: "edit", appointment })}
-                onCancel={() => setOpen({ kind: "cancel", appointment })}
-                onStartNote={() => startNote(appointment)}
-              />
-            ))}
-          </ul>
+          (day.date === today ? groupToday(day.appointments) : [{ title: null, items: day.appointments }]).map(
+            ({ title, items }) => (
+              <div key={title} className="mt-4">
+                {title && (
+                  <h3 className="mb-1.5 text-sm font-semibold text-slate-900">
+                    {title} <span className="font-normal text-slate-500">({items.length})</span>
+                  </h3>
+                )}
+                <ul className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white">
+                  {items.map((appointment) => (
+                    <AppointmentCard
+                      key={appointment.id}
+                      appointment={appointment}
+                      access={access}
+                      busy={pending}
+                      error={error?.id === appointment.id ? error.text : null}
+                      onChange={(change, roomId) => changeStatus(appointment, change, undefined, roomId)}
+                      onChangeRoom={(roomId) =>
+                        save(appointment.id, () => changeRoomAction(query, appointment.id, appointment.updatedAt, roomId))
+                      }
+                      onCheckIn={() => setOpen({ kind: "check-in", appointment })}
+                      onVerify={(formData) =>
+                        verifyEligibilityAction(query, appointment.id, appointment.updatedAt, formData)
+                      }
+                      onVerified={saved}
+                      onCollect={() => setOpen({ kind: "collect", appointment })}
+                      onWithdraw={() =>
+                        save(appointment.id, () => withdrawLinkAction(query, appointment.id, appointment.updatedAt))
+                      }
+                      onSimulate={() => save(appointment.id, () => simulatePaymentAction(query, appointment.id))}
+                      onEdit={() => setOpen({ kind: "edit", appointment })}
+                      onCancel={() => setOpen({ kind: "cancel", appointment })}
+                      onStartNote={() => startNote(appointment)}
+                    />
+                  ))}
+                </ul>
+              </div>
+            ),
+          )
         )}
       </section>
 
@@ -227,6 +259,14 @@ export function ScheduleWorkspace({
         <CancelDialog
           appointment={open.appointment}
           onConfirm={(reason) => changeStatus(open.appointment, "cancel", reason)}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open?.kind === "check-in" && (
+        <CheckInDialog
+          appointment={open.appointment}
+          query={query}
+          onSaved={saved}
           onClose={() => setOpen(null)}
         />
       )}

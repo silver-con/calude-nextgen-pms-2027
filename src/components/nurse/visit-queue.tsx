@@ -70,6 +70,7 @@ function VisitRow({
   const previous = previousStatus(status, visit.checkedInAt !== null, isTelehealth);
   const canMoveTo = (to: NurseVisit["status"]) => access.canManage || (access.canRoom && isRoomingStep(status, to));
   const rooming = next?.to === "IN_ROOM";
+  const needsVitals = !isTelehealth && status === "IN_ROOM" && !visit.hasVitals;
   return (
     <li className="py-3 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -96,11 +97,11 @@ function VisitRow({
         {next && canMoveTo(next.to) && (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || needsVitals}
             onClick={() => (rooming ? show("advance") : onMove(visit, "advance"))}
             className="rounded bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
           >
-            {rooming ? "Assign Room" : next.label}
+            {next.label}
           </button>
         )}
         {intake && access.canOpenChart && (
@@ -111,6 +112,11 @@ function VisitRow({
           >
             Vitals / Allergies / Meds
           </Link>
+        )}
+        {intake && !isTelehealth && (
+          <span className={`text-xs font-medium ${needsVitals ? "text-amber-800" : "text-green-800"}`}>
+            {needsVitals ? "Vitals needed" : "✓ Vitals recorded"}
+          </span>
         )}
         {access.canRoom && !isTelehealth && ROOMED.includes(status) && (
           <SmallButton disabled={busy} onClick={() => show("room")}>

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { formatTime } from "@/src/lib/appointment-format";
+import { canCheckIn, formatTime } from "@/src/lib/appointment-format";
 import { formatCents, formatVisitDate } from "@/src/lib/billing-format";
 import type { DashboardData } from "@/src/lib/dashboard";
 import { AUTH_STATUS_CLASS, AUTH_STATUS_LABELS, CATEGORY_CLASS, CATEGORY_LABELS } from "@/src/lib/document-format";
@@ -7,6 +7,7 @@ import { VISIT_TYPE_LABELS } from "@/src/lib/encounter-format";
 import { formatDate } from "@/src/lib/patient-format";
 import { Badge, ClinicalCard, EmptyState } from "../clinical/ui";
 import { StatusPill } from "../schedule/status-pill";
+import { TelehealthBadge } from "../schedule/telehealth-badge";
 
 const LINK = "font-medium text-teal-800 hover:underline";
 
@@ -110,10 +111,17 @@ export function Workqueues({ data }: { data: DashboardData }) {
                       ) : (
                         <span className="font-medium text-slate-900">{visit.patient.name}</span>
                       )}
-                      <StatusPill status={visit.status} />
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        {visit.isTelehealth && <TelehealthBadge />}
+                        {canCheckIn(visit.status, visit.isTelehealth) && (
+                          <Badge className="border border-slate-300 text-slate-700">Standby</Badge>
+                        )}
+                        <StatusPill status={visit.status} />
+                      </span>
                     </div>
                     <p className="text-xs text-slate-600">
-                      {VISIT_TYPE_LABELS[visit.visitType]} · {visit.roomNumber ?? "No room yet"} · {visit.provider}
+                      {VISIT_TYPE_LABELS[visit.visitType]} ·{" "}
+                      {!visit.isTelehealth && `${visit.roomNumber ?? "No room yet"} · `} {visit.provider}
                       {visit.location && ` · ${visit.location}`}
                     </p>
                   </div>

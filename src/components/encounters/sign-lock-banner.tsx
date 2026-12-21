@@ -1,6 +1,6 @@
 import { openTasksText, type TaskItem } from "@/src/lib/task-format";
 
-/** Why "Sign & Lock Note" is off, with a way to the tasks that hold it. */
+/** Why "Sign & Close Note" is off, with a way to the tasks that hold it. */
 export function SignLockBanner({ tasks, onShow }: { tasks: TaskItem[]; onShow: () => void }) {
   return (
     <div

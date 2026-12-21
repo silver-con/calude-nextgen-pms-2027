@@ -143,6 +143,12 @@ enum AppointmentStatus {
   CANCELLED
 }
 
+/// Staff check coverage with the payer themselves, then record the result.
+enum EligibilityStatus {
+  VERIFIED
+  SELF_PAY
+}
+
 enum SuperbillStatus {
   DRAFT
   READY_TO_SUBMIT
@@ -402,6 +408,7 @@ model User {
   encounterAmendments     EncounterAmendment[]     @relation("EncounterAmendedBy")
   appointmentsProvided    Appointment[]            @relation("AppointmentProvider")
   appointmentsCreated     Appointment[]            @relation("AppointmentCreatedBy")
+  eligibilityChecks       Appointment[]            @relation("AppointmentEligibilityCheckedBy")
   scheduleRules           ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
   locationAccess          UserLocationAccess[]
   superbillsProvided      Superbill[]              @relation("SuperbillProvider")
@@ -992,29 +999,35 @@ model Appointment {
   /// one, free text.
   roomNumber      String?   @db.VarChar(50)
 
-  status             AppointmentStatus @default(SCHEDULED)
+  status                     AppointmentStatus  @default(SCHEDULED)
   /// Set at check-in; required from CHECKED_IN through COMPLETED.
-  checkedInAt        DateTime?         @db.Timestamptz(6)
+  checkedInAt                DateTime?          @db.Timestamptz(6)
   /// Only when status = CANCELLED.
-  cancellationReason String?           @db.VarChar(500)
+  cancellationReason         String?            @db.VarChar(500)
+  /// How staff cleared the visit's coverage. All three are set together. An
+  /// in-clinic visit cannot be checked in without them (trigger).
+  eligibilityStatus          EligibilityStatus?
+  eligibilityCheckedAt       DateTime?          @db.Timestamptz(6)
+  eligibilityCheckedByUserId String?            @db.Uuid
   /// The visit's SOAP note. Only after check-in, one appointment per note.
-  encounterId        String?           @unique @db.Uuid
+  encounterId                String?            @unique @db.Uuid
 
   createdByUserId String    @db.Uuid
   createdAt       DateTime  @default(now()) @db.Timestamptz(6)
   updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
   deletedAt       DateTime? @db.Timestamptz(6)
 
-  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  patient      Patient            @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
-  location     ClinicLocation     @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
-  provider     User               @relation("AppointmentProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
-  createdBy    User               @relation("AppointmentCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  organization         Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient              Patient            @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  location             ClinicLocation     @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  provider             User               @relation("AppointmentProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  createdBy            User               @relation("AppointmentCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  eligibilityCheckedBy User?              @relation("AppointmentEligibilityCheckedBy", fields: [organizationId, eligibilityCheckedByUserId], references: [organizationId, id], onDelete: Restrict)
   /// Includes patientId, so the note must belong to the same patient.
-  encounter    Encounter?         @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  encounter            Encounter?         @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
   /// Includes locationId, so the room must be at the visit's location.
-  room         ClinicRoom?        @relation(fields: [organizationId, locationId, roomId], references: [organizationId, locationId, id], onDelete: Restrict)
-  payments     FrontDeskPayment[]
+  room                 ClinicRoom?        @relation(fields: [organizationId, locationId, roomId], references: [organizationId, locationId, id], onDelete: Restrict)
+  payments             FrontDeskPayment[]
 
   @@unique([organizationId, id])
   /// Target for FrontDeskPayment's link, so a payment and its visit share a patient.

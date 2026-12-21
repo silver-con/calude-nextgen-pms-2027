@@ -5,6 +5,7 @@ import type { AppointmentItem } from "@/src/lib/appointment-format";
 import { formatCents } from "@/src/lib/billing-format";
 import type { ActionResult } from "@/src/lib/clinical-format";
 import { InlineForm, Input } from "../clinical/ui";
+import { EligibilityChoice } from "./eligibility-choice";
 
 /** Staff check coverage with the payer themselves, then record what the patient owes. */
 export function EligibilityForm<T>({
@@ -25,7 +26,7 @@ export function EligibilityForm<T>({
       <InlineForm
         id={`eligibility-${id}`}
         title="Verify Eligibility & Set Copay"
-        submitLabel={due === "amount" ? "Create Payment Link" : "Confirm Visit"}
+        submitLabel={due === "amount" ? "Send Payment Link" : "Confirm Visit"}
         action={action}
         onSaved={onSaved}
         onCancel={onClose}
@@ -36,8 +37,9 @@ export function EligibilityForm<T>({
               Check the patient&apos;s coverage with the payer, then enter what is due before the visit.
               {paidCents > 0 && ` ${formatCents(paidCents)} is already paid for this visit.`}
             </p>
-            <fieldset>
-              <legend className="sr-only">Amount due</legend>
+            <EligibilityChoice error={field.errors.eligibility} defaultValue={field.values.eligibility} />
+            <fieldset className="mt-3">
+              <legend className="text-xs font-medium text-slate-700">Amount due</legend>
               <div className="flex flex-wrap gap-x-5 gap-y-1">
                 {[
                   ["amount", "Copay or balance due"],
@@ -69,6 +71,11 @@ export function EligibilityForm<T>({
                 autoComplete="off"
                 className="mt-2 max-w-40"
               />
+            )}
+            {due === "amount" && (
+              <p className="mt-2 text-xs text-slate-600">
+                This makes a link for you to copy and send. The app doesn&apos;t email or text it.
+              </p>
             )}
           </>
         )}

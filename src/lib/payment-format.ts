@@ -1,6 +1,6 @@
 // Front-desk payment labels and data shapes. Safe to import from client
 // components: no database access here.
-import type { FrontDeskPaymentMethod, FrontDeskPaymentType } from "@/app/generated/prisma/enums";
+import type { CoverageType, FrontDeskPaymentMethod, FrontDeskPaymentType, InsurancePriority } from "@/app/generated/prisma/enums";
 
 export const PAYMENT_TYPE_LABELS: Record<FrontDeskPaymentType, string> = {
   COPAY: "Copay",
@@ -24,5 +24,20 @@ export type DeskMethod = (typeof DESK_METHODS)[number];
 
 /** An earlier claim the patient owes money on. */
 export type OpenBalance = { claimId: string; claimNumber: string; visitDate: string; balanceDueCents: number };
+
+/** What the front desk needs to clear a patient. Dates are YYYY-MM-DD. */
+export type CheckInInfo = {
+  policies: {
+    id: string;
+    priority: InsurancePriority;
+    coverageType: CoverageType;
+    payerName: string;
+    planName: string | null;
+    memberId: string | null;
+    /** Set when the policy is no longer in effect today. */
+    endedOn: string | null;
+  }[];
+  balances: OpenBalance[];
+};
 
 export const paymentPath = (token: string) => `/pay/${token}`;

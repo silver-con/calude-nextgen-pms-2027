@@ -5,6 +5,7 @@
 // fields on the encounter, so this file never writes those fields.
 import "server-only";
 import type { Prisma } from "@/app/generated/prisma/client";
+import { completeSignedVisit, lockNoteVisit } from "./appointments";
 import { ForbiddenError, getEffectivePermissions, type Session } from "./auth";
 import { audit, ClinicalInputError, diff, EDIT_CLINICAL, withPatientLock } from "./clinical";
 import { localDateTimeIn } from "./clinical-input";
@@ -422,7 +423,7 @@ async function copyToProblemList(tx: Tx, session: Session, patientId: string, di
   return added;
 }
 
-/** Saves any unsaved edits, then signs. Nothing is saved if signing is refused. */
+/** Saves any unsaved edits, signs, and completes the linked visit. Nothing is saved if signing is refused. */
 export async function signEncounter(
   session: Session,
   patientId: string,
@@ -437,6 +438,8 @@ export async function signEncounter(
     const missing = missingToSign(input);
     if (missing.length > 0) throw new ClinicalInputError(`Fill in before signing: ${missing.join(", ")}.`);
 
+    if (!UUID_PATTERN.test(encounterId)) throw new ClinicalInputError(NOT_FOUND);
+    const visit = await lockNoteVisit(tx, organizationId, encounterId);
     await applyDraft(tx, session, patientId, encounterId, input, expectedUpdatedAt, timeZone);
     // The database has the final say. Any change to a task locks the note.
     const openTasks = await tx.encounterTask.findMany({
@@ -455,7 +458,8 @@ export async function signEncounter(
       after: { status: "SIGNED", signedAt: signedAt.toISOString(), signedByUserId: userId },
     });
     const addedProblems = await copyToProblemList(tx, session, patientId, input.diagnoses);
-    return { encounter: await reload(tx, organizationId, patientId, encounterId), addedProblems };
+    const visitCompleted = visit !== null && (await completeSignedVisit(tx, session, visit));
+    return { encounter: await reload(tx, organizationId, patientId, encounterId), addedProblems, visitCompleted };
   });
 }
 

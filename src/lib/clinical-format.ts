@@ -140,6 +140,22 @@ export type VitalItem = {
   notes: string | null;
 };
 
+/** One line for a queue, such as "BP 128/82 · HR 76 · Temp 98.6 °F · SpO2 98%". */
+export function vitalsSummary(
+  vital: Pick<VitalItem, "bpSystolic" | "bpDiastolic" | "heartRate" | "tempFahrenheit" | "spo2Percent" | "weightLbs" | "painScore">,
+): string {
+  return [
+    vital.bpSystolic !== null && `BP ${vital.bpSystolic}/${vital.bpDiastolic}`,
+    vital.heartRate !== null && `HR ${vital.heartRate}`,
+    vital.tempFahrenheit !== null && `Temp ${vital.tempFahrenheit} °F`,
+    vital.spo2Percent !== null && `SpO2 ${vital.spo2Percent}%`,
+    vital.weightLbs !== null && `${vital.weightLbs} lb`,
+    vital.painScore !== null && `Pain ${vital.painScore}/10`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export type ClinicalProfileData = AllergySection & {
   problems: ProblemItem[];
   medications: MedicationItem[];

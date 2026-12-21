@@ -129,10 +129,17 @@ export function NurseWorkspace({ initial, access }: { initial: NurseStation; acc
       {visits ? (
         <div className="mt-5 grid items-start gap-5 lg:grid-cols-2">
           <VisitQueue
-            title="Waiting Room & Intake"
-            subtitle="Checked in or in a room, not seen yet"
+            title="Ready for Intake"
+            subtitle="Checked in by the front desk, waiting for a nurse"
             empty="Nobody is waiting for intake."
-            visits={visits.filter(({ status }) => status === "CHECKED_IN" || status === "IN_ROOM")}
+            visits={visits.filter(({ status }) => status === "CHECKED_IN")}
+            {...queue}
+          />
+          <VisitQueue
+            title="Intake in Progress"
+            subtitle="In a room: record vitals, then mark ready for the doctor"
+            empty="No intake is in progress."
+            visits={visits.filter(({ status }) => status === "IN_ROOM")}
             intake
             {...queue}
           />

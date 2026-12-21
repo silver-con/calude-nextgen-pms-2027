@@ -3,14 +3,17 @@
 // AuditLog rows. The appointment is always locked first, so staff and the
 // payment webhook take turns. This only records money: it never charges a card.
 import "server-only";
-import type { Prisma } from "@/app/generated/prisma/client";
-import { canCollectFor, canVerifyEligibility, type ScheduleAccess } from "./appointment-format";
+import { randomUUID } from "node:crypto";
+import type { Appointment, Prisma } from "@/app/generated/prisma/client";
+import type { EligibilityStatus } from "@/app/generated/prisma/enums";
+import { canCheckIn, canCollectFor, canVerifyEligibility, type ScheduleAccess } from "./appointment-format";
 import {
   applyChange,
   checkCurrent,
   errorText,
   isTelehealthVisit,
   lockAppointment,
+  NO_ELIGIBILITY,
   requireScheduleAccess,
 } from "./appointments";
 import { recordAuditLog, recordSystemAuditLog } from "./audit";
@@ -18,8 +21,10 @@ import type { Session } from "./auth";
 import { postFrontDeskPayment } from "./billing";
 import { formatCents } from "./billing-format";
 import { audit, ClinicalInputError } from "./clinical";
-import type { OpenBalance } from "./payment-format";
-import type { CollectInput } from "./payment-input";
+import { todayIn } from "./patient-format";
+import { getOrganizationTimezone } from "./patients";
+import type { CheckInInfo, OpenBalance } from "./payment-format";
+import type { CheckInInput, CollectInput } from "./payment-input";
 import { createPaymentLink, withdrawPaymentLinks } from "./payment-links";
 import type { PaymentSucceeded } from "./payment-webhook";
 import { prisma } from "./prisma";
@@ -55,95 +60,189 @@ const owedByPatient = (organizationId: string, patientId: string) =>
   }) satisfies Prisma.SuperbillWhereInput;
 
 /** The patient's earlier claims with a balance they owe, oldest first. Recorded as a VIEW. */
+async function loadBalances(tx: Tx, session: Session, patientId: string): Promise<OpenBalance[]> {
+  await recordAuditLog({ action: "VIEW", resourceType: "PatientBalance", resourceId: patientId }, { db: tx, session });
+  const claims = await tx.superbill.findMany({
+    where: owedByPatient(session.organizationId, patientId),
+    orderBy: [{ encounter: { encounterDate: "asc" } }, { id: "asc" }],
+    select: { id: true, claimNumber: true, balanceDueCents: true, encounter: { select: { encounterDate: true } } },
+  });
+  return claims.map((claim) => ({
+    claimId: claim.id,
+    claimNumber: claim.claimNumber,
+    visitDate: claim.encounter.encounterDate.toISOString(),
+    balanceDueCents: claim.balanceDueCents,
+  }));
+}
+
 export async function getOpenBalances(session: Session, appointmentId: string): Promise<OpenBalance[]> {
-  const { organizationId } = session;
   return changeVisit(
     session,
     appointmentId,
     ({ canCollect }) => canCollect,
-    async (tx, { patientId }) => {
-      await recordAuditLog({ action: "VIEW", resourceType: "PatientBalance", resourceId: patientId }, { db: tx, session });
-      const claims = await tx.superbill.findMany({
-        where: owedByPatient(organizationId, patientId),
-        orderBy: [{ encounter: { encounterDate: "asc" } }, { id: "asc" }],
-        select: {
-          id: true,
-          claimNumber: true,
-          balanceDueCents: true,
-          encounter: { select: { encounterDate: true } },
-        },
-      });
-      return claims.map((claim) => ({
-        claimId: claim.id,
-        claimNumber: claim.claimNumber,
-        visitDate: claim.encounter.encounterDate.toISOString(),
-        balanceDueCents: claim.balanceDueCents,
-      }));
-    },
+    (tx, { patientId }) => loadBalances(tx, session, patientId),
   );
 }
 
+type DeskPayment = Pick<CollectInput, "claimId" | "amountCents" | "paymentType" | "paymentMethod" | "externalReference">;
+
 /**
- * Records money the front desk has taken. A previous-balance payment goes
- * straight to the chosen claim. Any other payment waits for this visit's
- * claim, unless it has already been made.
+ * Saves money taken at the desk. A previous-balance payment goes straight to
+ * the chosen claim. Any other payment waits for this visit's claim, unless it
+ * has already been made. The caller holds the visit's lock.
  */
-export async function collectPayment(session: Session, appointmentId: string, input: CollectInput) {
+async function recordPayment(tx: Tx, session: Session, visit: Appointment, payment: DeskPayment, id: string = randomUUID()) {
   const { organizationId, userId } = session;
-  const { requestId, claimId, amountCents, paymentType, paymentMethod, externalReference } = input;
+  const { patientId, encounterId } = visit;
+  const { claimId, amountCents, paymentType, paymentMethod, externalReference } = payment;
+  let superbillId: string | null = null;
+  if (claimId) {
+    await tx.$queryRaw`
+      SELECT "id" FROM "Superbill"
+      WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${claimId}::uuid
+      FOR UPDATE`;
+    const claim = await tx.superbill.findFirst({
+      where: { ...owedByPatient(organizationId, patientId), id: claimId },
+      select: { id: true, balanceDueCents: true },
+    });
+    if (!claim) throw new ClinicalInputError("This claim no longer has a patient balance.", "claimId");
+    if (amountCents > claim.balanceDueCents) {
+      throw new ClinicalInputError(`Only ${formatCents(claim.balanceDueCents)} is due on this claim.`, "amount");
+    }
+    superbillId = claim.id;
+  } else if (encounterId) {
+    // Generating a claim locks the note too, so one of the two always sees the other.
+    await tx.$queryRaw`
+      SELECT "id" FROM "Encounter"
+      WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${encounterId}::uuid
+      FOR SHARE`;
+    const claim = await tx.superbill.findFirst({
+      where: { organizationId, encounterId, deletedAt: null, status: { not: "VOID" } },
+      select: { id: true },
+    });
+    superbillId = claim?.id ?? null;
+  }
+
+  const data = {
+    patientId,
+    appointmentId: visit.id,
+    paymentType,
+    paymentMethod,
+    amountCents,
+    externalReference,
+    status: "PAID",
+  } as const;
+  const paidAt = new Date();
+  await tx.frontDeskPayment.create({ data: { ...data, id, organizationId, paidAt, recordedByUserId: userId } });
+  await audit(tx, session, "CREATE", RESOURCE, id, { before: null, after: { ...data, paidAt: paidAt.toISOString() } });
+  if (superbillId) await postFrontDeskPayment(tx, session, superbillId, id);
+}
+
+/** Records money the front desk has taken for a visit. */
+export async function collectPayment(session: Session, appointmentId: string, input: CollectInput) {
+  const { requestId, ...payment } = input;
   await changeVisit(
     session,
     appointmentId,
     ({ canCollect }) => canCollect,
     async (tx, visit, isTelehealth) => {
-      const { patientId, encounterId } = visit;
       // A repeated click: the first one already saved this payment.
-      const repeated = { organizationId, id: requestId, appointmentId };
+      const repeated = { organizationId: session.organizationId, id: requestId, appointmentId };
       if ((await tx.frontDeskPayment.count({ where: repeated })) > 0) return;
       if (!canCollectFor(visit.status, isTelehealth)) {
         throw new ClinicalInputError(
           isTelehealth ? "Telehealth visits are paid by payment link." : "This visit is closed, so no payment can be added.",
         );
       }
+      await recordPayment(tx, session, visit, payment, requestId);
+    },
+  );
+}
 
-      let superbillId: string | null = null;
-      if (claimId) {
-        await tx.$queryRaw`
-          SELECT "id" FROM "Superbill"
-          WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${claimId}::uuid
-          FOR UPDATE`;
-        const claim = await tx.superbill.findFirst({
-          where: { ...owedByPatient(organizationId, patientId), id: claimId },
-          select: { id: true, balanceDueCents: true },
-        });
-        if (!claim) throw new ClinicalInputError("This claim no longer has a patient balance.", "claimId");
-        if (amountCents > claim.balanceDueCents) {
-          throw new ClinicalInputError(`Only ${formatCents(claim.balanceDueCents)} is due on this claim.`, "amount");
-        }
-        superbillId = claim.id;
-      } else if (encounterId) {
-        // Generating a claim locks the note too, so one of the two always sees the other.
-        await tx.$queryRaw`
-          SELECT "id" FROM "Encounter"
-          WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${encounterId}::uuid
-          FOR SHARE`;
-        const claim = await tx.superbill.findFirst({
-          where: { organizationId, encounterId, deletedAt: null, status: { not: "VOID" } },
-          select: { id: true },
-        });
-        superbillId = claim?.id ?? null;
+// ─── Financial clearance ────────────────────────────────────
+
+const activePolicies = (organizationId: string, patientId: string) =>
+  ({
+    organizationId,
+    patientId,
+    isActive: true,
+    deletedAt: null,
+    priority: { in: ["PRIMARY", "SECONDARY"] },
+  }) satisfies Prisma.PatientInsuranceWhereInput;
+
+/** Records who checked coverage and when. "Verified" needs a policy to verify. */
+async function clearance(tx: Tx, session: Session, patientId: string, eligibilityStatus: EligibilityStatus) {
+  const { organizationId, userId } = session;
+  if (eligibilityStatus === "VERIFIED") {
+    const insured = await tx.patientInsurance.count({
+      where: { ...activePolicies(organizationId, patientId), coverageType: { not: "SELF_PAY" } },
+    });
+    if (insured === 0) {
+      throw new ClinicalInputError(
+        "No active insurance is on file. Choose Self-Pay, or add the policy to the patient's chart first.",
+        "eligibility",
+      );
+    }
+  }
+  return { eligibilityStatus, eligibilityCheckedAt: new Date(), eligibilityCheckedByUserId: userId };
+}
+
+/** The patient's active insurance and unpaid balances for the check-in form. Both are recorded as a VIEW. */
+export async function getCheckInInfo(session: Session, id: string): Promise<CheckInInfo> {
+  const { organizationId } = session;
+  const today = todayIn(await getOrganizationTimezone(organizationId));
+  return changeVisit(
+    session,
+    id,
+    (access) => access.canCheckIn,
+    async (tx, { patientId }) => {
+      await recordAuditLog({ action: "VIEW", resourceType: "PatientInsurance", resourceId: patientId }, { db: tx, session });
+      const policies = await tx.patientInsurance.findMany({
+        where: activePolicies(organizationId, patientId),
+        orderBy: { priority: "asc" },
+        select: {
+          id: true,
+          priority: true,
+          coverageType: true,
+          payerName: true,
+          planName: true,
+          memberId: true,
+          terminationDate: true,
+        },
+      });
+      return {
+        policies: policies.map(({ terminationDate, ...policy }) => {
+          const end = terminationDate?.toISOString().slice(0, 10) ?? null;
+          return { ...policy, endedOn: end && end < today ? end : null };
+        }),
+        balances: await loadBalances(tx, session, patientId),
+      };
+    },
+  );
+}
+
+/** The only way into Checked In for an in-clinic visit: coverage, any payments and the status are saved together. */
+export async function checkInVisit(session: Session, id: string, expectedUpdatedAt: string, input: CheckInInput) {
+  const { eligibility, copayCents, balance, paymentMethod, externalReference } = input;
+  await changeVisit(
+    session,
+    id,
+    (access) => access.canCheckIn,
+    async (tx, visit, isTelehealth) => {
+      checkCurrent(visit, expectedUpdatedAt);
+      if (!canCheckIn(visit.status, isTelehealth)) {
+        throw new ClinicalInputError("Only an in-clinic visit on standby can be checked in.");
       }
-
-      const data = { patientId, appointmentId, paymentType, paymentMethod, amountCents, externalReference, status: "PAID" } as const;
-      const paidAt = new Date();
-      await tx.frontDeskPayment.create({
-        data: { ...data, id: requestId, organizationId, paidAt, recordedByUserId: userId },
-      });
-      await audit(tx, session, "CREATE", RESOURCE, requestId, {
-        before: null,
-        after: { ...data, paidAt: paidAt.toISOString() },
-      });
-      if (superbillId) await postFrontDeskPayment(tx, session, superbillId, requestId);
+      const cleared = await clearance(tx, session, visit.patientId, eligibility);
+      if (paymentMethod) {
+        const shared = { paymentMethod, externalReference };
+        if (balance) await recordPayment(tx, session, visit, { ...shared, ...balance, paymentType: "PREVIOUS_BALANCE" });
+        if (copayCents > 0) {
+          const paymentType = eligibility === "SELF_PAY" ? "SELF_PAY_DEPOSIT" : "COPAY";
+          await recordPayment(tx, session, visit, { ...shared, claimId: null, amountCents: copayCents, paymentType });
+        }
+      }
+      await applyChange(tx, session, visit, { ...cleared, status: "CHECKED_IN", checkedInAt: new Date() });
     },
   );
 }
@@ -151,7 +250,12 @@ export async function collectPayment(session: Session, appointmentId: string, in
 // ─── Telehealth pre-visit ───────────────────────────────────
 
 /** Nothing due confirms the visit. Otherwise a payment link is made and the visit waits for it. */
-export async function verifyEligibility(session: Session, id: string, expectedUpdatedAt: string, amountCents: number) {
+export async function verifyEligibility(
+  session: Session,
+  id: string,
+  expectedUpdatedAt: string,
+  { eligibility, amountCents }: { eligibility: EligibilityStatus; amountCents: number },
+) {
   await changeVisit(
     session,
     id,
@@ -161,15 +265,16 @@ export async function verifyEligibility(session: Session, id: string, expectedUp
       if (!canVerifyEligibility(visit.status, isTelehealth)) {
         throw new ClinicalInputError("Only a telehealth visit waiting for eligibility can be verified.");
       }
+      const cleared = await clearance(tx, session, visit.patientId, eligibility);
       if (amountCents === 0) {
-        await applyChange(tx, session, visit, { status: "CONFIRMED" });
+        await applyChange(tx, session, visit, { ...cleared, status: "CONFIRMED" });
         return;
       }
       if (visit.startTime <= new Date()) {
         throw new ClinicalInputError("This visit's start time has passed, so a payment link would already be expired. Reschedule it first.");
       }
       await createPaymentLink(tx, session, visit, amountCents);
-      await applyChange(tx, session, visit, { status: "AWAITING_PAYMENT" });
+      await applyChange(tx, session, visit, { ...cleared, status: "AWAITING_PAYMENT" });
     },
   );
 }
@@ -186,7 +291,9 @@ export async function withdrawLink(session: Session, id: string, expectedUpdated
       if (count === 0 && visit.status !== "AWAITING_PAYMENT") {
         throw new ClinicalInputError("This visit has no unpaid payment link.");
       }
-      if (visit.status === "AWAITING_PAYMENT") await applyChange(tx, session, visit, { status: "PENDING_ELIGIBILITY" });
+      if (visit.status === "AWAITING_PAYMENT") {
+        await applyChange(tx, session, visit, { ...NO_ELIGIBILITY, status: "PENDING_ELIGIBILITY" });
+      }
     },
   );
 }

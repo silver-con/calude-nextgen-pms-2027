@@ -95,7 +95,7 @@ export function NurseTasksPanel({
           <InlineForm
             id={`task-${encounterId}`}
             title="Order a nurse task or procedure"
-            submitLabel="Order Task"
+            submitLabel="Send to Nurse"
             action={(formData) => orderTaskAction(patientId, encounterId, formData)}
             onSaved={saved}
             onCancel={() => setOrdering(false)}
@@ -120,28 +120,13 @@ export function NurseTasksPanel({
                   maxLength={MAX_TASK_TEXT}
                   className="sm:col-span-2"
                 />
-                {visit?.canSend ? (
-                  <label className="flex items-start gap-2 text-sm text-slate-800 sm:col-span-2">
-                    <input
-                      type="checkbox"
-                      name="sendToNurse"
-                      defaultChecked={field.values.title === undefined || field.values.sendToNurse === "on"}
-                      className="mt-0.5 size-4 accent-teal-700"
-                    />
-                    <span>
-                      Send to Nurse for Procedure
-                      <span className="block text-xs text-slate-600">
-                        Moves the visit{visit.roomNumber && ` in ${visit.roomNumber}`} to Needs Procedure.
-                      </span>
-                    </span>
-                  </label>
-                ) : (
-                  <p className="text-xs text-slate-600 sm:col-span-2">
-                    {visit?.status === "NEEDS_PROCEDURE"
+                <p className="text-xs text-slate-600 sm:col-span-2">
+                  {visit?.canSend
+                    ? `Moves the visit${visit.roomNumber ? ` in ${visit.roomNumber}` : ""} to Procedure Needed. The note can't be signed until the nurse completes this.`
+                    : visit?.status === "NEEDS_PROCEDURE"
                       ? "The patient is already waiting for the nurse."
                       : "The nurse will see this task, but the visit's status won't change, because the patient isn't in a room."}
-                  </p>
-                )}
+                </p>
               </div>
             )}
           </InlineForm>

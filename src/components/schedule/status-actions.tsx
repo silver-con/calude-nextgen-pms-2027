@@ -3,6 +3,7 @@
 import {
   type AppointmentItem,
   canCancel,
+  canCheckIn,
   canCollectFor,
   canMarkNoShow,
   canSkipToProvider,
@@ -26,6 +27,7 @@ export function StatusActions({
   access,
   disabled,
   onChange,
+  onCheckIn,
   onVerify,
   onCollect,
   onEdit,
@@ -35,6 +37,7 @@ export function StatusActions({
   access: ScheduleAccess;
   disabled: boolean;
   onChange: (change: StatusChange) => void;
+  onCheckIn: () => void;
   onVerify: () => void;
   onCollect: () => void;
   onEdit: () => void;
@@ -42,6 +45,7 @@ export function StatusActions({
 }) {
   const { status, checkedInAt, hasNote, isTelehealth } = appointment;
   const { canManage, canRoom, canCollect } = access;
+  const standby = canCheckIn(status, isTelehealth);
   const next = nextStep(status, isTelehealth);
   const previous = previousStatus(status, checkedInAt !== null, isTelehealth);
   const mode = editMode(status);
@@ -51,11 +55,22 @@ export function StatusActions({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {next && canMoveTo(next.to) && (
-        <button type="button" disabled={disabled} onClick={() => onChange("advance")} className={MAIN_BUTTON}>
-          {next.label}
+      {standby && access.canCheckIn && (
+        <button type="button" disabled={disabled} onClick={onCheckIn} className={MAIN_BUTTON}>
+          Check In
         </button>
       )}
+      {next &&
+        canMoveTo(next.to) &&
+        (standby ? (
+          <SmallButton disabled={disabled} onClick={() => onChange("advance")}>
+            {next.label}
+          </SmallButton>
+        ) : (
+          <button type="button" disabled={disabled} onClick={() => onChange("advance")} className={MAIN_BUTTON}>
+            {next.label}
+          </button>
+        ))}
       {canManage && canSkipToProvider(status, isTelehealth) && (
         <SmallButton disabled={disabled} onClick={() => onChange("with-provider")}>
           With Provider

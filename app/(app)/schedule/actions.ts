@@ -40,7 +40,9 @@ import { ForbiddenError, getCurrentSession, getEffectivePermissions, type Sessio
 import { ClinicalInputError } from "@/src/lib/clinical";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
 import {
+  checkInVisit,
   collectPayment,
+  getCheckInInfo,
   getOpenBalances,
   getSimulatedPayment,
   verifyEligibility,
@@ -49,11 +51,12 @@ import {
 import { formatCents } from "@/src/lib/billing-format";
 import { todayIn } from "@/src/lib/patient-format";
 import { findPatientChoices, getOrganizationTimezone } from "@/src/lib/patients";
-import type { OpenBalance } from "@/src/lib/payment-format";
-import { parseCollect, parseEligibility } from "@/src/lib/payment-input";
+import type { CheckInInfo, OpenBalance } from "@/src/lib/payment-format";
+import { parseCheckIn, parseCollect, parseEligibility } from "@/src/lib/payment-input";
 import { getWebhookSecret, SIGNATURE_HEADER, signWebhook } from "@/src/lib/payment-webhook";
 
 const NO_MANAGE = "You don't have permission to change the schedule.";
+const NO_CHECK_IN = "Checking a patient in needs permission to manage the schedule and to take payments.";
 const NO_ROOMING = "You don't have permission to room patients or check eligibility.";
 const NO_PAYMENTS = "You don't have permission to take payments.";
 const NO_LINKS = "You don't have permission to manage payment links.";
@@ -170,6 +173,15 @@ export async function openOrStartNoteAction(
   );
 }
 
+/** Start Visit on the Dashboard. Returns the note's address. */
+export async function startVisitAction(id: string): Promise<ActionResult<string>> {
+  return withAccess(
+    (access) => access.canEditNotes,
+    NO_NOTES,
+    async (session) => ({ ok: true, data: await openOrStartNote(session, String(id)) }),
+  );
+}
+
 export async function findPatientsAction(text: string): Promise<ActionResult<PatientChoice[]>> {
   return withManager(async (session) => ({
     ok: true,
@@ -205,7 +217,36 @@ export async function changeRoomAction(
   });
 }
 
-// ─── Payments ───────────────────────────────────────────────
+// ─── Check-in and payments ──────────────────────────────────
+
+export async function loadCheckInAction(id: string): Promise<ActionResult<CheckInInfo>> {
+  return withAccess(
+    (access) => access.canCheckIn,
+    NO_CHECK_IN,
+    async (session) => ({ ok: true, data: await getCheckInInfo(session, String(id)) }),
+  );
+}
+
+export async function checkInAction(
+  query: ScheduleQuery,
+  id: string,
+  expectedUpdatedAt: string,
+  formData: FormData,
+): Promise<ActionResult<SavedDay>> {
+  return withAccess(
+    (access) => access.canCheckIn,
+    NO_CHECK_IN,
+    async (session) => {
+      const parsed = parseCheckIn(formData);
+      if (!parsed.ok) return invalid(parsed.errors);
+      await checkInVisit(session, String(id), expectedUpdatedAt, parsed.input);
+      const shown = await shownDay(session, query);
+      const paid = parsed.input.copayCents + (parsed.input.balance?.amountCents ?? 0);
+      const notice = `Checked in${paid > 0 ? ` and recorded ${formatCents(paid)}` : ""}. The patient is now ready for intake.`;
+      return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
+    },
+  );
+}
 
 export async function loadOpenBalancesAction(id: string): Promise<ActionResult<OpenBalance[]>> {
   return withAccess(
@@ -244,9 +285,9 @@ export async function verifyEligibilityAction(
     const parsed = parseEligibility(formData);
     if (!parsed.ok) return invalid(parsed.errors);
     const { amountCents } = parsed.input;
-    await verifyEligibility(session, id, expectedUpdatedAt, amountCents);
+    await verifyEligibility(session, id, expectedUpdatedAt, parsed.input);
     const shown = await shownDay(session, query);
-    const notice = amountCents === 0 ? "Nothing due. The visit is confirmed." : "Payment link created.";
+    const notice = amountCents === 0 ? "Nothing due. The visit is confirmed." : "Payment link created. Copy it and send it to the patient.";
     return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
   });
 }

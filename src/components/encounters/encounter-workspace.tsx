@@ -363,7 +363,7 @@ function DraftEditor({
               onClick={() => setSigning(true)}
               className="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
             >
-              Sign &amp; Lock Note
+              Sign &amp; Close Note
             </button>
           </div>
         </div>

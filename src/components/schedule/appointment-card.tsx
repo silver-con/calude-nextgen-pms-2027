@@ -5,7 +5,9 @@ import { useState } from "react";
 import {
   type AppointmentItem,
   canStartNote,
+  canStartTelehealth,
   editMode,
+  ELIGIBILITY_LABELS,
   formatTime,
   needsRoom,
   previousStatus,
@@ -35,6 +37,7 @@ export function AppointmentCard({
   error,
   onChange,
   onChangeRoom,
+  onCheckIn,
   onVerify,
   onVerified,
   onCollect,
@@ -50,6 +53,7 @@ export function AppointmentCard({
   error: string | null;
   onChange: (change: StatusChange, roomId?: string) => void;
   onChangeRoom: (roomId: string) => void;
+  onCheckIn: () => void;
   onVerify: (formData: FormData) => Promise<ActionResult<SavedDay>>;
   onVerified: (data: SavedDay, notice?: string) => void;
   onCollect: () => void;
@@ -106,6 +110,9 @@ export function AppointmentCard({
           {isTelehealth && <TelehealthBadge />}
           <span className="ml-auto flex flex-wrap items-center gap-1.5">
             {appointment.outsideHours && <Badge className="bg-orange-100 text-orange-900">⚠ Outside Clinic Hours</Badge>}
+            {appointment.eligibilityStatus && (
+              <Badge className="bg-slate-100 text-slate-700">{ELIGIBILITY_LABELS[appointment.eligibilityStatus]}</Badge>
+            )}
             {paidCents > 0 && (
               <Badge className="bg-green-100 text-green-800">
                 <span className="font-semibold">Paid {formatCents(paidCents)}</span>
@@ -184,6 +191,7 @@ export function AppointmentCard({
             access={access}
             disabled={busy}
             onChange={change}
+            onCheckIn={onCheckIn}
             onVerify={() => show("eligibility")}
             onCollect={onCollect}
             onEdit={onEdit}
@@ -202,7 +210,7 @@ export function AppointmentCard({
 }
 
 function NoteButton({
-  appointment: { patient, noteId, hasNote, status },
+  appointment: { patient, noteId, hasNote, status, isTelehealth },
   access,
   busy,
   onStart,
@@ -220,12 +228,15 @@ function NoteButton({
     );
   }
   if (!access.canEditNotes || hasNote || status === "CANCELLED" || status === "NO_SHOW") return null;
-  const ready = canStartNote(status);
+  const ready = canStartNote(status, isTelehealth);
+  const isStart = canStartTelehealth(status, isTelehealth);
   return (
     <span className="flex items-center gap-2">
-      {!ready && <span className="text-xs text-slate-500">Check in first</span>}
+      {!ready && (
+        <span className="text-xs text-slate-500">{isTelehealth ? "Confirm eligibility and payment first" : "Check in first"}</span>
+      )}
       <button type="button" disabled={busy || !ready} onClick={onStart} className={NOTE_BUTTON}>
-        Start SOAP Note
+        {isStart ? "Start Telehealth Visit" : "Start SOAP Note"}
       </button>
     </span>
   );

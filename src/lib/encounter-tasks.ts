@@ -109,23 +109,17 @@ export async function orderTask(session: Session, patientId: string, encounterId
     if (!note) throw new ClinicalInputError("Visit not found.");
     if (note.status !== "DRAFT") throw new ClinicalInputError("This note is already signed, so tasks can't be ordered on it.");
 
-    const { sendToNurse, ...fields } = input;
-    const visit = sendToNurse ? await lockVisit(tx, session, encounterId) : null;
-    if (sendToNurse && visit?.status !== "NEEDS_PROCEDURE") {
-      if (!visit || !canSendToNurse(visit.status, await isTelehealthVisit(tx, organizationId, visit))) {
-        throw new ClinicalInputError(
-          "The patient is no longer in a room, so the visit can't be sent to the nurse. Untick that box to order the task anyway.",
-        );
-      }
-    }
+    // A patient in a room moves to Needs Procedure. Otherwise only the task is sent.
+    const visit = await lockVisit(tx, session, encounterId);
+    const moves = visit !== null && canSendToNurse(visit.status, await isTelehealthVisit(tx, organizationId, visit));
     const row = await tx.encounterTask.create({
-      data: { organizationId, encounterId, patientId, orderedByUserId: userId, ...fields },
+      data: { organizationId, encounterId, patientId, orderedByUserId: userId, ...input },
     });
     await audit(tx, session, "CREATE", RESOURCE, row.id, {
       before: null,
-      after: { encounterId, patientId, orderedByUserId: userId, ...fields, status: row.status },
+      after: { encounterId, patientId, orderedByUserId: userId, ...input, status: row.status },
     });
-    if (visit && visit.status !== "NEEDS_PROCEDURE") await applyChange(tx, session, visit, { status: "NEEDS_PROCEDURE" });
+    if (moves) await applyChange(tx, session, visit, { status: "NEEDS_PROCEDURE" });
     return loadNoteTasks(organizationId, encounterId, tx);
   });
 }

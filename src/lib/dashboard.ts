@@ -3,10 +3,11 @@
 // Nothing here is audited; opening a chart, schedule day or claim is.
 import "server-only";
 import type { Prisma } from "@/app/generated/prisma/client";
-import { addDays } from "./appointment-format";
+import { addDays, intakeStart } from "./appointment-format";
 import { listScheduleLocations, VIEW_SCHEDULE } from "./appointments";
 import type { Session } from "./auth";
 import { listReadyVisits, loadBillingTotals, VIEW_BILLING } from "./billing";
+import { vitalsSummary } from "./clinical-format";
 import { zonedTimeToUtc } from "./clinical-input";
 import { type LocationAccess, getLocationAccess } from "./location-access";
 import { getNoteAccess } from "./encounters";
@@ -57,6 +58,7 @@ async function loadToday(organizationId: string) {
       ...row,
       startTime: startTime.toISOString(),
       timeZone: byId.get(locationId)!.timeZone,
+      isTelehealth: row.visitType === "TELEHEALTH" || byId.get(locationId)!.isTelehealth,
       /** Named only when the clinic has more than one location. */
       location: locations.length > 1 ? byId.get(locationId)!.name : null,
       patient: { id: patient.id, name: personName(patient) },
@@ -83,6 +85,7 @@ async function loadReadyPatients(organizationId: string, userId: string, access:
         visitType: true,
         roomNumber: true,
         status: true,
+        checkedInAt: true,
         locationId: true,
         patient: patientName,
         provider: patientName,
@@ -91,8 +94,33 @@ async function loadReadyPatients(organizationId: string, userId: string, access:
     }),
   ]);
   const byId = new Map(locations.map((item) => [item.id, item]));
+  // Newest first, so the first match is the latest set taken at this visit.
+  const arrivals = rows.flatMap(({ checkedInAt }) => (checkedInAt ? [checkedInAt.getTime()] : []));
+  const vitals =
+    arrivals.length > 0
+      ? await prisma.patientVital.findMany({
+          where: {
+            organizationId,
+            deletedAt: null,
+            patientId: { in: rows.map(({ patient }) => patient.id) },
+            recordedAt: { gte: intakeStart(new Date(Math.min(...arrivals))) },
+          },
+          orderBy: [{ recordedAt: "desc" }, { id: "desc" }],
+        })
+      : [];
+  const summary = (patientId: string, checkedInAt: Date | null) => {
+    const latest =
+      checkedInAt && vitals.find((vital) => vital.patientId === patientId && vital.recordedAt >= intakeStart(checkedInAt));
+    if (!latest) return null;
+    const { tempFahrenheit, weightLbs } = latest;
+    return vitalsSummary({
+      ...latest,
+      tempFahrenheit: tempFahrenheit && tempFahrenheit.toNumber(),
+      weightLbs: weightLbs && weightLbs.toNumber(),
+    });
+  };
   return rows
-    .map(({ patient, provider, encounter, locationId, startTime, ...row }) => ({
+    .map(({ patient, provider, encounter, locationId, startTime, checkedInAt, ...row }) => ({
       ...row,
       startTime: startTime.toISOString(),
       timeZone: byId.get(locationId)!.timeZone,
@@ -100,6 +128,8 @@ async function loadReadyPatients(organizationId: string, userId: string, access:
       patient: personName(patient),
       provider: personName(provider),
       isMine: provider.id === userId,
+      /** Null when none were taken at this visit. */
+      vitals: summary(patient.id, checkedInAt),
       // The note when there is one. It is started from the Schedule otherwise.
       href:
         encounter && !encounter.deletedAt

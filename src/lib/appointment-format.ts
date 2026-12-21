@@ -1,6 +1,6 @@
 // Labels, pill colors, status steps and plain data shapes for the schedule.
 // Safe to import from client components: no database access here.
-import type { AppointmentStatus, RoomType, VisitType } from "@/app/generated/prisma/enums";
+import type { AppointmentStatus, EligibilityStatus, RoomType, VisitType } from "@/app/generated/prisma/enums";
 import type { Option } from "./encounter-format";
 
 export const STATUS_LABELS: Record<AppointmentStatus, string> = {
@@ -12,7 +12,7 @@ export const STATUS_LABELS: Record<AppointmentStatus, string> = {
   IN_ROOM: "In Room",
   READY_FOR_PROVIDER: "Ready for Provider",
   WITH_PROVIDER: "With Provider",
-  NEEDS_PROCEDURE: "Needs Procedure",
+  NEEDS_PROCEDURE: "Procedure Needed",
   PROCEDURE_DONE: "Procedure Done",
   COMPLETED: "Completed",
   NO_SHOW: "No Show",
@@ -28,11 +28,16 @@ export const STATUS_CLASS: Record<AppointmentStatus, string> = {
   IN_ROOM: "bg-violet-100 text-violet-800",
   READY_FOR_PROVIDER: "bg-indigo-100 text-indigo-800",
   WITH_PROVIDER: "bg-amber-100 text-amber-900",
-  NEEDS_PROCEDURE: "bg-fuchsia-100 text-fuchsia-900",
+  NEEDS_PROCEDURE: "bg-red-700 text-white",
   PROCEDURE_DONE: "bg-cyan-100 text-cyan-900",
   COMPLETED: "bg-emerald-700 text-white",
   NO_SHOW: "bg-red-100 text-red-800",
   CANCELLED: "bg-slate-100 text-slate-500 line-through",
+};
+
+export const ELIGIBILITY_LABELS: Record<EligibilityStatus, string> = {
+  VERIFIED: "Eligibility Verified",
+  SELF_PAY: "Self-Pay",
 };
 
 /** Lengths offered when booking. The database allows 5 to 480 minutes. */
@@ -43,9 +48,8 @@ export const DURATIONS = [15, 20, 30, 45, 60];
 type Step = { to: AppointmentStatus; label: string };
 const NEXT_STEP: Partial<Record<AppointmentStatus, Step>> = {
   SCHEDULED: { to: "CONFIRMED", label: "Confirm" },
-  CONFIRMED: { to: "CHECKED_IN", label: "Check In" },
-  CHECKED_IN: { to: "IN_ROOM", label: "Room" },
-  IN_ROOM: { to: "READY_FOR_PROVIDER", label: "Ready for Provider" },
+  CHECKED_IN: { to: "IN_ROOM", label: "Start Intake" },
+  IN_ROOM: { to: "READY_FOR_PROVIDER", label: "Ready for Doctor" },
   READY_FOR_PROVIDER: { to: "WITH_PROVIDER", label: "With Provider" },
   PROCEDURE_DONE: { to: "WITH_PROVIDER", label: "With Provider" },
   WITH_PROVIDER: { to: "COMPLETED", label: "Complete" },
@@ -53,8 +57,9 @@ const NEXT_STEP: Partial<Record<AppointmentStatus, Step>> = {
 
 /**
  * The one-click flow: where a visit goes next, and the button's label.
- * Telehealth visits are confirmed by the eligibility step or a paid link, and
- * skip the room. Needs Procedure has no step: completing or cancelling the
+ * Check-in is not a one-click step: see canCheckIn. Telehealth visits are
+ * confirmed by the eligibility step or a paid link, start straight from
+ * Confirmed (see canStartTelehealth) and skip the room. Needs Procedure has no step: completing or cancelling the
  * nurse's tasks moves the visit on.
  */
 export function nextStep(status: AppointmentStatus, isTelehealth: boolean): Step | null {
@@ -62,6 +67,17 @@ export function nextStep(status: AppointmentStatus, isTelehealth: boolean): Step
   if (isTelehealth && status === "CHECKED_IN") return NEXT_STEP.IN_ROOM!;
   return NEXT_STEP[status] ?? null;
 }
+
+/** Standby: in-clinic visits the front desk hasn't cleared and checked in yet. */
+export const canCheckIn = (status: AppointmentStatus, isTelehealth: boolean) =>
+  !isTelehealth && (status === "SCHEDULED" || status === "CONFIRMED");
+
+/** A confirmed telehealth visit has no check-in or room: starting its note starts the visit. */
+export const canStartTelehealth = (status: AppointmentStatus, isTelehealth: boolean) =>
+  isTelehealth && status === "CONFIRMED";
+
+/** Vitals count for a visit from the minute of check-in, because the vitals form has no seconds. */
+export const intakeStart = (checkedInAt: Date) => new Date(Math.floor(checkedInAt.getTime() / 60_000) * 60_000);
 
 /** The provider can walk in before anyone marks the patient ready. */
 export const canSkipToProvider = (status: AppointmentStatus, isTelehealth: boolean) =>
@@ -145,8 +161,9 @@ export function editMode(status: AppointmentStatus): EditMode | null {
 
 export const canMarkNoShow = (status: AppointmentStatus) => BEFORE_CHECK_IN.includes(status);
 export const canCancel = (status: AppointmentStatus) => editMode(status) !== null;
-/** A note can be linked only after check-in. */
-export const canStartNote = (status: AppointmentStatus) => IN_CLINIC.includes(status) || status === "COMPLETED";
+/** A note can be linked only after check-in. Starting a confirmed telehealth visit checks it in. */
+export const canStartNote = (status: AppointmentStatus, isTelehealth: boolean) =>
+  IN_CLINIC.includes(status) || status === "COMPLETED" || canStartTelehealth(status, isTelehealth);
 
 export type StatusChange = "advance" | "with-provider" | "undo" | "no-show" | "cancel";
 
@@ -183,6 +200,7 @@ export type AppointmentItem = {
   paymentLink: PaymentLink | null;
   status: AppointmentStatus;
   checkedInAt: string | null;
+  eligibilityStatus: EligibilityStatus | null;
   cancellationReason: string | null;
   updatedAt: string;
   patient: { id: string; name: string; mrn: string; age: string };
@@ -224,6 +242,8 @@ export type SlotWarnings = string[];
 
 export type ScheduleAccess = {
   canManage: boolean;
+  /** Clear a patient at the front desk and check them in. */
+  canCheckIn: boolean;
   /** Room patients and check telehealth eligibility. */
   canRoom: boolean;
   /** Take front-desk payments. */

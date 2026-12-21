@@ -10,8 +10,6 @@ export type TaskOrderInput = {
   title: string;
   priority: TaskPriority;
   instructions: string | null;
-  /** Also move the visit to Needs Procedure. */
-  sendToNurse: boolean;
 };
 
 export const MAX_TASK_TITLE = 200;
@@ -37,7 +35,7 @@ export function parseTaskOrder(formData: FormData): Parsed<TaskOrderInput> {
     errors.instructions = `Instructions must be ${MAX_TASK_TEXT} characters or fewer.`;
   }
   if (!taskType || !priority || !title || Object.keys(errors).length > 0) return { ok: false, errors };
-  return { ok: true, input: { taskType, title, priority, instructions, sendToNurse: formData.get("sendToNurse") === "on" } };
+  return { ok: true, input: { taskType, title, priority, instructions } };
 }
 
 export function parseCompletion(formData: FormData): Parsed<string> {

@@ -45,13 +45,13 @@ export function SignDialog({
       className="m-auto w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-800 shadow-xl backdrop:bg-slate-900/40"
     >
       <h2 id="sign-dialog-title" className="text-lg font-semibold text-slate-900">
-        {ready ? "Sign and lock this note?" : "This note isn't ready to sign"}
+        {ready ? "Sign and close this note?" : "This note isn't ready to sign"}
       </h2>
       {ready ? (
         <div className="mt-3 space-y-3">
           <p>
             Signing as <strong>{signer}</strong>. The note, diagnoses and billing codes can never be changed afterwards.
-            Corrections are added as amendments.
+            Corrections are added as amendments. If the note belongs to an open visit, that visit is marked Completed.
           </p>
           {otherProvider && (
             <Notice tone="info">The provider for this visit is {otherProvider}. The note will show you as the signer.</Notice>
@@ -88,7 +88,7 @@ export function SignDialog({
             disabled={pending}
             className="rounded-md bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800 disabled:opacity-60"
           >
-            {pending ? "Signing…" : "Sign & Lock"}
+            {pending ? "Signing…" : "Sign & Close"}
           </button>
         )}
       </div>

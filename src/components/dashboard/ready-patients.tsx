@@ -1,4 +1,9 @@
+"use client";
+
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useState, useTransition } from "react";
+import { startVisitAction } from "@/app/(app)/schedule/actions";
 import { formatTime } from "@/src/lib/appointment-format";
 import type { DashboardData } from "@/src/lib/dashboard";
 import { VISIT_TYPE_LABELS } from "@/src/lib/encounter-format";
@@ -7,6 +12,20 @@ import { StatusPill } from "../schedule/status-pill";
 
 /** Patients roomed and ready, or back from a nurse procedure. The doctor's own come first. */
 export function ReadyPatients({ patients }: { patients: NonNullable<DashboardData["readyPatients"]> }) {
+  const router = useRouter();
+  const [error, setError] = useState<{ id: string; text: string } | null>(null);
+  const [pending, startTransition] = useTransition();
+  function start(id: string) {
+    startTransition(async () => {
+      try {
+        const result = await startVisitAction(id);
+        if (result.ok) router.push(result.data);
+        else setError({ id, text: result.errors.form });
+      } catch {
+        setError({ id, text: "Couldn't reach the server. Check your connection and try again." });
+      }
+    });
+  }
   const waiting = patients.length > 0;
   return (
     <section
@@ -35,6 +54,7 @@ export function ReadyPatients({ patients }: { patients: NonNullable<DashboardDat
               <p className="text-xs text-slate-600">
                 {formatTime(visit.startTime, visit.timeZone)} · {VISIT_TYPE_LABELS[visit.visitType]}
               </p>
+              <p className="mt-1 text-xs font-medium text-slate-900">{visit.vitals ?? "No vitals recorded at this visit"}</p>
               <p className="mt-1 text-xs">
                 {visit.isMine ? (
                   <Badge className="bg-teal-100 text-teal-900">Your patient</Badge>
@@ -42,6 +62,21 @@ export function ReadyPatients({ patients }: { patients: NonNullable<DashboardDat
                   <span className="text-slate-600">{visit.provider}</span>
                 )}
               </p>
+              {visit.status === "READY_FOR_PROVIDER" && (
+                <button
+                  type="button"
+                  disabled={pending}
+                  onClick={() => start(visit.id)}
+                  className="mt-2 rounded bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+                >
+                  Start Visit
+                </button>
+              )}
+              {error?.id === visit.id && (
+                <p role="alert" className="mt-1 text-xs text-red-700">
+                  {error.text}
+                </p>
+              )}
             </li>
           ))}
         </ul>

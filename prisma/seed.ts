@@ -1679,6 +1679,14 @@ async function seed(prisma: PrismaClient) {
             startTime,
             endTime: new Date(startTime.getTime() + details.durationMinutes * 60_000),
             checkedInAt: checkedInTime ? clinicTime(dayOffset, checkedInTime, timezone) : null,
+            // The front desk clears a patient at check-in.
+            ...(checkedInTime
+              ? {
+                  eligibilityStatus: "VERIFIED" as const,
+                  eligibilityCheckedAt: clinicTime(dayOffset, checkedInTime, timezone),
+                  eligibilityCheckedByUserId: receptionistId,
+                }
+              : {}),
             encounterId: encounter?.id ?? null,
             createdByUserId: receptionistId,
           },
@@ -1692,6 +1700,7 @@ async function seed(prisma: PrismaClient) {
           visitType: row.visitType,
           status: row.status,
           checkedInAt: row.checkedInAt?.toISOString() ?? null,
+          eligibilityStatus: row.eligibilityStatus,
           encounterId: row.encounterId,
         });
       }
@@ -1763,7 +1772,16 @@ async function seed(prisma: PrismaClient) {
         } else {
           const booking = { ...appointment, patientId, providerId: secondProviderId, locationId: telehealthId };
           const row = await tx.appointment.create({
-            data: { ...booking, organizationId, startTime, endTime, createdByUserId: receptionistId },
+            data: {
+              ...booking,
+              organizationId,
+              startTime,
+              endTime,
+              eligibilityStatus: "VERIFIED",
+              eligibilityCheckedAt: new Date(),
+              eligibilityCheckedByUserId: receptionistId,
+              createdByUserId: receptionistId,
+            },
           });
           await auditScheduling("Appointment", row.id, "Receptionist", {
             ...booking,

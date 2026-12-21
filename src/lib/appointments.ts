@@ -11,10 +11,12 @@ import {
   canMarkNoShow,
   canSkipToProvider,
   canStartNote,
+  canStartTelehealth,
   DURATIONS,
   editMode,
   formatLocalTime,
   formatTime,
+  intakeStart,
   isRoomingStep,
   needsRoom,
   nextStep,
@@ -64,6 +66,7 @@ export function getScheduleAccess(permissions: ReadonlySet<string>): ScheduleAcc
   const canCollect = canView && permissions.has(COLLECT_PAYMENTS);
   return {
     canManage,
+    canCheckIn: canManage && canCollect,
     canRoom,
     canCollect,
     canShareLinks: canRoom || canCollect,
@@ -210,6 +213,7 @@ async function loadDay(
         : null,
       status: row.status,
       checkedInAt: row.checkedInAt?.toISOString() ?? null,
+      eligibilityStatus: row.eligibilityStatus,
       cancellationReason: row.cancellationReason,
       updatedAt: row.updatedAt.toISOString(),
       patient: {
@@ -512,6 +516,9 @@ type AuditedFields = Pick<
   | "status"
   | "checkedInAt"
   | "cancellationReason"
+  | "eligibilityStatus"
+  | "eligibilityCheckedAt"
+  | "eligibilityCheckedByUserId"
   | "encounterId"
 >;
 
@@ -528,8 +535,18 @@ const snapshot = (row: AuditedFields) => ({
   status: row.status,
   checkedInAt: row.checkedInAt?.toISOString() ?? null,
   cancellationReason: row.cancellationReason,
+  eligibilityStatus: row.eligibilityStatus,
+  eligibilityCheckedAt: row.eligibilityCheckedAt?.toISOString() ?? null,
+  eligibilityCheckedByUserId: row.eligibilityCheckedByUserId,
   encounterId: row.encounterId,
 });
+
+/** For a visit that goes back before its coverage was checked. */
+export const NO_ELIGIBILITY = {
+  eligibilityStatus: null,
+  eligibilityCheckedAt: null,
+  eligibilityCheckedByUserId: null,
+} satisfies Partial<AuditedFields>;
 
 /** Saves only what changed, with its UPDATE entry. Saving no change records nothing. */
 export async function applyChange(tx: Tx, session: Session, current: Appointment, data: Partial<AuditedFields>) {
@@ -627,7 +644,14 @@ export async function rescheduleAppointment(
           { locationId, roomId: input.roomId, status, isTelehealth },
           current,
         );
-        await applyChange(tx, session, current, { ...fields, ...room, status, startTime, endTime });
+        await applyChange(tx, session, current, {
+          ...fields,
+          ...room,
+          status,
+          startTime,
+          endTime,
+          ...(isTelehealth === wasTelehealth ? {} : NO_ELIGIBILITY),
+        });
         await movePaymentLinks(tx, session, id, startTime);
         return { savedDate: input.date, notice: "Appointment updated." };
       }),
@@ -711,7 +735,7 @@ function statusUpdate(
     case "advance": {
       const step = nextStep(status, isTelehealth);
       if (!step) break;
-      return { status: step.to, ...(step.to === "CHECKED_IN" ? { checkedInAt: new Date() } : {}) };
+      return { status: step.to };
     }
     case "with-provider":
       if (canSkipToProvider(status, isTelehealth)) return { status: "WITH_PROVIDER" };
@@ -722,7 +746,14 @@ function statusUpdate(
       if (status === "CHECKED_IN" && current.encounterId) {
         throw new ClinicalInputError("This check-in can't be undone because a SOAP note is linked to the visit.");
       }
-      return { status: to, cancellationReason: null, ...(status === "CHECKED_IN" ? { checkedInAt: null } : {}) };
+      // The front desk clears the patient again at the next check-in.
+      const uncleared = to === "SCHEDULED" || to === "PENDING_ELIGIBILITY" || (to === "CONFIRMED" && !isTelehealth);
+      return {
+        status: to,
+        cancellationReason: null,
+        ...(status === "CHECKED_IN" ? { checkedInAt: null } : {}),
+        ...(uncleared ? NO_ELIGIBILITY : {}),
+      };
     }
     case "no-show":
       if (canMarkNoShow(status)) return { status: "NO_SHOW" };
@@ -731,6 +762,13 @@ function statusUpdate(
       if (canCancel(status)) return { status: "CANCELLED", cancellationReason: reason };
   }
   throw new ClinicalInputError("That step isn't available for this appointment.");
+}
+
+/** Whether any vitals were taken since the patient checked in. */
+async function hasIntakeVitals(tx: Tx, { organizationId, patientId, checkedInAt }: Appointment) {
+  if (!checkedInAt) return false;
+  const where = { organizationId, patientId, deletedAt: null, recordedAt: { gte: intakeStart(checkedInAt) } };
+  return (await tx.patientVital.count({ where })) > 0;
 }
 
 export async function changeStatus(
@@ -758,6 +796,9 @@ export async function changeStatus(
         const update = statusUpdate(current, change, reason, isTelehealth);
         const status = update.status ?? current.status;
         if (!isRoomingStep(current.status, status)) await requireManage(tx, session);
+        if (current.status === "IN_ROOM" && status === "READY_FOR_PROVIDER" && !(await hasIntakeVitals(tx, current))) {
+          throw new ClinicalInputError("Record this visit's vitals before marking the patient ready for the doctor.");
+        }
         // Entering a room always takes an explicit choice, even if one was planned.
         const entering = current.status === "CHECKED_IN" && status === "IN_ROOM";
         const room =
@@ -777,9 +818,32 @@ export async function changeStatus(
 }
 
 /**
+ * Holds the note's visit for a signature. Always before the note itself is
+ * changed, the same order as payments. Signing is not limited by location.
+ */
+export async function lockNoteVisit(tx: Tx, organizationId: string, encounterId: string): Promise<Appointment | null> {
+  await tx.$queryRaw`
+    SELECT "id" FROM "Appointment"
+    WHERE "organizationId" = ${organizationId}::uuid AND "encounterId" = ${encounterId}::uuid
+    FOR UPDATE`;
+  return tx.appointment.findFirst({ where: { organizationId, encounterId, deletedAt: null } });
+}
+
+/** Signing the note ends the visit. An in-clinic visit that never got a room is left as it is. */
+export async function completeSignedVisit(tx: Tx, session: Session, visit: Appointment): Promise<boolean> {
+  const isTelehealth = await isTelehealthVisit(tx, session.organizationId, visit);
+  const seen = isTelehealth
+    ? visit.status === "CHECKED_IN" || ROOMED.includes(visit.status)
+    : visit.roomId !== null && ROOMED.includes(visit.status);
+  if (seen) await applyChange(tx, session, visit, { status: "COMPLETED" });
+  return seen;
+}
+
+/**
  * Opens the appointment's note, or starts a draft filled in from the
  * appointment and links it. The draft, the link and both audit entries are
- * saved together. Returns where to go.
+ * saved together. A patient who is ready, or a confirmed telehealth visit, is
+ * then with the provider. Returns where to go.
  */
 export async function openOrStartNote(session: Session, id: string) {
   const { organizationId } = session;
@@ -797,9 +861,18 @@ export async function openOrStartNote(session: Session, id: string) {
     const permissions = await getEffectivePermissions(session.userId, organizationId, tx);
     if (!permissions.has(VIEW_SCHEDULE)) throw new ForbiddenError(VIEW_SCHEDULE);
     const current = await lockAppointment(tx, session, id);
+    const isTelehealth = await isTelehealthVisit(tx, organizationId, current);
+    const start: Partial<AuditedFields> =
+      current.status === "READY_FOR_PROVIDER" || canStartTelehealth(current.status, isTelehealth)
+        ? { status: "WITH_PROVIDER", checkedInAt: current.checkedInAt ?? new Date() }
+        : {};
     // A second click, or a colleague, may have started it already.
-    if (current.encounterId) return current.encounterId;
-    if (!canStartNote(current.status)) {
+    if (current.encounterId) {
+      const isDraft = await tx.encounter.count({ where: { organizationId, id: current.encounterId, status: "DRAFT" } });
+      if (isDraft > 0) await applyChange(tx, session, current, start);
+      return current.encounterId;
+    }
+    if (!canStartNote(current.status, isTelehealth)) {
       throw new ClinicalInputError("Check the patient in before starting the SOAP note.");
     }
 
@@ -814,7 +887,7 @@ export async function openOrStartNote(session: Session, id: string) {
       chiefComplaint: reasonForVisit,
     };
     const newId = await createDraft(tx, session, patientId, draft, { locationId, providerId });
-    await applyChange(tx, session, current, { encounterId: newId });
+    await applyChange(tx, session, current, { ...start, encounterId: newId });
     return newId;
   });
   return `/patients/${patientId}/encounters/${encounterId}`;

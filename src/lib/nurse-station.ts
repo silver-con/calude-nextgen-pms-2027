@@ -2,7 +2,7 @@
 // organization and to the locations the user may use.
 import "server-only";
 import type { Prisma } from "@/app/generated/prisma/client";
-import { addDays, IN_CLINIC, needsRoom } from "./appointment-format";
+import { addDays, IN_CLINIC, intakeStart, needsRoom } from "./appointment-format";
 import { getScheduleAccess, listScheduleLocations, VIEW_SCHEDULE } from "./appointments";
 import { recordAuditLog } from "./audit";
 import { getEffectivePermissions, type Session } from "./auth";
@@ -122,6 +122,18 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
     }),
   ]);
 
+  // Only patients still in intake need the check.
+  const intake = (visits ?? []).filter(({ status }) => status === "CHECKED_IN" || status === "IN_ROOM");
+  const vitals =
+    intake.length > 0
+      ? await prisma.patientVital.groupBy({
+          by: ["patientId"],
+          where: { organizationId, deletedAt: null, patientId: { in: intake.map(({ patient }) => patient.id) } },
+          _max: { recordedAt: true },
+        })
+      : [];
+  const lastVitals = new Map(vitals.map(({ patientId, _max }) => [patientId, _max.recordedAt]));
+
   return {
     loadedAt: new Date().toISOString(),
     timeZone,
@@ -156,6 +168,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
           otherDay: otherDay(startTime, zone),
           isTelehealth: visit.visitType === "TELEHEALTH" || isTelehealth,
           checkedInAt: checkedInAt?.toISOString() ?? null,
+          hasVitals: checkedInAt !== null && (lastVitals.get(patient.id) ?? new Date(0)) >= intakeStart(checkedInAt),
           updatedAt: updatedAt.toISOString(),
           patient: {
             id: patient.id,

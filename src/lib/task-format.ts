@@ -85,6 +85,8 @@ export type NurseVisit = {
   /** Null until the patient is in it. */
   roomNumber: string | null;
   checkedInAt: string | null;
+  /** Any vitals taken since check-in. */
+  hasVitals: boolean;
   updatedAt: string;
   patient: { id: string; name: string; mrn: string; age: string };
   provider: string;

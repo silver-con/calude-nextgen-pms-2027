@@ -77,7 +77,7 @@ export async function signEncounterAction(
   return withNoteEditor("sign", "signature", async (session, timeZone) => {
     const parsed = parseDraft(draft, timeZone);
     if (!parsed.ok) return invalid(parsed.errors);
-    const { encounter, addedProblems } = await signEncounter(
+    const { encounter, addedProblems, visitCompleted } = await signEncounter(
       session,
       patientId,
       encounterId,
@@ -86,7 +86,7 @@ export async function signEncounterAction(
       timeZone,
     );
     const problems = addedProblems.length > 0 ? ` Added to the problem list: ${addedProblems.join(", ")}.` : "";
-    return { ok: true, data: encounter, notice: `Note signed and locked.${problems}` };
+    return { ok: true, data: encounter, notice: `Note signed and locked.${visitCompleted ? " The visit is completed." : ""}${problems}` };
   });
 }
 
@@ -124,7 +124,7 @@ export async function orderTaskAction(
     const parsed = parseTaskOrder(formData);
     if (!parsed.ok) return invalid(parsed.errors);
     const data = await orderTask(session, String(patientId), String(encounterId), parsed.input);
-    return { ok: true, data, notice: `Ordered "${parsed.input.title}". It is now on the Nurse Station.` };
+    return { ok: true, data, notice: `Sent "${parsed.input.title}" to the Nurse Station.` };
   });
 }
 

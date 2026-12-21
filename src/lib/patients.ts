@@ -461,13 +461,20 @@ function withoutSsn<T extends { ssnLast4Encrypted: string | null }>({ ssnLast4En
 /**
  * Loads a chart and records the HIPAA VIEW entry. Null if not in this
  * organization. `viewResource` names the chart section that was opened, e.g.
- * "PatientClinicalProfile"; the Face Sheet is recorded as "Patient".
+ * "PatientClinicalProfile"; the Face Sheet is recorded as "Patient". Pass
+ * `viewResourceId` when the thing opened has its own id, e.g. an Encounter. The
+ * caller must already have checked that it belongs to this patient.
  */
-export async function getPatientChart(session: Session, patientId: string, viewResource = RESOURCE) {
+export async function getPatientChart(
+  session: Session,
+  patientId: string,
+  viewResource = RESOURCE,
+  viewResourceId?: string,
+) {
   const patient = await loadPatient(prisma, session.organizationId, patientId);
   if (!patient) return null;
 
-  await recordAuditLog({ action: "VIEW", resourceType: viewResource, resourceId: patient.id }, { session });
+  await recordAuditLog({ action: "VIEW", resourceType: viewResource, resourceId: viewResourceId ?? patient.id }, { session });
   return withoutSsn(patient);
 }
 

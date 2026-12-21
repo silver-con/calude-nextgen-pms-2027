@@ -45,7 +45,7 @@ const numberOrNull = (value: Prisma.Decimal | null) => (value === null ? null : 
 const personName = (user: { firstName: string; lastName: string }) => `${user.firstName} ${user.lastName}`;
 
 /** Only the keys whose values differ, as { before, after } for the audit log. */
-function diff(before: Record<string, Json>, after: Record<string, Json>) {
+export function diff(before: Record<string, Json>, after: Record<string, Json>) {
   const keys = Object.keys(after).filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
   return {
     keys,
@@ -196,7 +196,7 @@ export async function loadClinicalProfile(organizationId: string, patientId: str
  * a time (the patient row is locked), so stale checks and "before" values stay
  * accurate. The edit permission is checked again inside the transaction.
  */
-async function withPatientLock<T>(session: Session, patientId: string, work: (tx: Tx) => Promise<T>): Promise<T> {
+export async function withPatientLock<T>(session: Session, patientId: string, work: (tx: Tx) => Promise<T>): Promise<T> {
   const { organizationId } = session;
   if (!UUID_PATTERN.test(patientId)) throw new ClinicalInputError("Patient not found.");
 
@@ -234,7 +234,7 @@ function toInputError(error: unknown): unknown {
   return error;
 }
 
-async function audit(
+export async function audit(
   tx: Tx,
   session: Session,
   action: "CREATE" | "UPDATE",

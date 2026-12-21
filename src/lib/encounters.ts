@@ -175,10 +175,10 @@ async function requireNoteAccess(tx: Tx, session: Session, need: "edit" | "sign"
 }
 
 /** The facility and provider must be active in this organization, or unchanged. */
-async function checkHeader(
+export async function checkHeader(
   tx: Tx,
   organizationId: string,
-  { locationId, providerId }: VisitHeaderInput,
+  { locationId, providerId }: Pick<VisitHeaderInput, "locationId" | "providerId">,
   current?: { locationId: string; providerId: string },
 ) {
   if (locationId !== current?.locationId) {
@@ -196,18 +196,31 @@ async function checkHeader(
   }
 }
 
-export async function createEncounter(session: Session, patientId: string, input: VisitHeaderInput): Promise<string> {
+/**
+ * Starts a draft and records its CREATE entry inside the caller's transaction.
+ * `booked` is the facility and provider an appointment already has, which stay
+ * valid even if they were deactivated since.
+ */
+export async function createDraft(
+  tx: Tx,
+  session: Session,
+  patientId: string,
+  input: VisitHeaderInput,
+  booked?: { locationId: string; providerId: string },
+): Promise<string> {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
-    await requireNoteAccess(tx, session, "edit");
-    await checkHeader(tx, organizationId, input);
-    const row = await tx.encounter.create({ data: { organizationId, patientId, ...input } });
-    await audit(tx, session, "CREATE", RESOURCE, row.id, {
-      before: null,
-      after: { patientId, ...input, encounterDate: input.encounterDate.toISOString(), status: row.status },
-    });
-    return row.id;
+  await requireNoteAccess(tx, session, "edit");
+  await checkHeader(tx, organizationId, input, booked);
+  const row = await tx.encounter.create({ data: { organizationId, patientId, ...input } });
+  await audit(tx, session, "CREATE", RESOURCE, row.id, {
+    before: null,
+    after: { patientId, ...input, encounterDate: input.encounterDate.toISOString(), status: row.status },
   });
+  return row.id;
+}
+
+export async function createEncounter(session: Session, patientId: string, input: VisitHeaderInput): Promise<string> {
+  return withPatientLock(session, patientId, (tx) => createDraft(tx, session, patientId, input));
 }
 
 async function loadCurrent(tx: Tx, organizationId: string, patientId: string, encounterId: string) {

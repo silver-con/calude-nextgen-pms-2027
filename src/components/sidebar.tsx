@@ -7,6 +7,8 @@ type NavItem = {
   label: string;
   /** Items without an href are not built yet. */
   href?: string;
+  /** Set when opening the page is an audited VIEW. */
+  noPrefetch?: boolean;
   /** Hidden from users who lack this permission. */
   permission: string;
 };
@@ -16,7 +18,7 @@ const SECTIONS: { title: string; items: NavItem[] }[] = [
     title: "Clinic",
     items: [
       { label: "Patients", href: "/patients", permission: "patient.view" },
-      { label: "Schedule", permission: "schedule.view" },
+      { label: "Schedule", href: "/schedule", noPrefetch: true, permission: "schedule.view" },
     ],
   },
   {
@@ -46,13 +48,14 @@ export function Sidebar({ organizationName, permissions }: { organizationName: s
           <div key={title}>
             <p className="px-2 pb-1 text-xs font-medium text-slate-500">{title}</p>
             <ul className="space-y-0.5">
-              {items.map(({ label, href }) => {
+              {items.map(({ label, href, noPrefetch }) => {
                 const isActive = href !== undefined && (pathname === href || pathname.startsWith(`${href}/`));
                 return (
                   <li key={label}>
                     {href ? (
                       <Link
                         href={href}
+                        prefetch={noPrefetch ? false : undefined}
                         aria-current={isActive ? "page" : undefined}
                         className={`block rounded-md px-2 py-2 text-sm font-medium ${
                           isActive ? "bg-teal-50 text-teal-800" : "text-slate-700 hover:bg-slate-100"

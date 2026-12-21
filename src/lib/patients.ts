@@ -2,10 +2,11 @@
 // the session's organization, and every PHI view or change is audited.
 import "server-only";
 import type { InsurancePriority, Prisma } from "@/app/generated/prisma/client";
+import type { PatientChoice } from "./appointment-format";
 import { recordAuditLog } from "./audit";
 import { ForbiddenError, getEffectivePermissions, requirePermission, type Session, UnauthorizedError } from "./auth";
 import { decryptPhi, encryptPhi } from "./encryption";
-import { toIsoDate } from "./patient-format";
+import { formatAge, formatDate, todayIn, toIsoDate } from "./patient-format";
 import { EDITABLE_PRIORITIES, type FormValues, type InsuranceInput, type PatientInput } from "./patient-input";
 import { type DbClient, prisma } from "./prisma";
 
@@ -194,6 +195,31 @@ export async function searchPatients(session: Session, query: DirectoryQuery) {
     },
   });
   return { patients, total, page, pageCount, timezone };
+}
+
+/** Up to 8 active patients for the booking form. Uses the directory's search rules. */
+export async function findPatientChoices(session: Session, text: string): Promise<PatientChoice[]> {
+  const { organizationId } = session;
+  const q = text.trim().slice(0, 100);
+  if (q.length < 2) return [];
+  const [where, timezone] = await Promise.all([
+    searchWhere(organizationId, { q, status: "active", page: 1 }),
+    getOrganizationTimezone(organizationId),
+  ]);
+  const patients = await prisma.patient.findMany({
+    where,
+    orderBy: [{ lastName: "asc" }, { firstName: "asc" }, { id: "asc" }],
+    take: 8,
+    select: { id: true, mrn: true, firstName: true, lastName: true, dateOfBirth: true },
+  });
+  const today = todayIn(timezone);
+  return patients.map(({ id, mrn, firstName, lastName, dateOfBirth }) => ({
+    id,
+    mrn,
+    name: `${firstName} ${lastName}`,
+    dob: formatDate(dateOfBirth),
+    age: formatAge(dateOfBirth, today),
+  }));
 }
 
 // ─── Providers ──────────────────────────────────────────────

@@ -624,6 +624,83 @@ const CLINICAL: Record<string, SeedClinical> = {
   },
 };
 
+// Sample visits, keyed by "First Last". Each starts as a DRAFT with its codes;
+// one with `signedAt` is then signed by the Provider, as the app will do
+// (the database rejects an encounter created already signed). Procedure
+// descriptions are plain wording, not the official CPT descriptors.
+type SeedEncounter = Omit<
+  Prisma.EncounterUncheckedCreateInput,
+  "organizationId" | "patientId" | "locationId" | "providerId" | "status" | "signedAt" | "signedByUserId" | "diagnoses" | "procedures"
+> & {
+  signedAt?: Date;
+  diagnoses: Prisma.EncounterDiagnosisUncheckedCreateWithoutEncounterInput[];
+  procedures: Prisma.EncounterProcedureUncheckedCreateWithoutEncounterInput[];
+};
+
+const ENCOUNTERS: Record<string, SeedEncounter[]> = {
+  // Matches the vitals recorded on 2026-12-01.
+  "Robert Thompson": [
+    {
+      encounterDate: at("2026-12-01T16:00:00Z"),
+      visitType: "FOLLOW_UP",
+      chiefComplaint: "Follow-up of blood pressure and diabetes; right knee pain",
+      subjective: [
+        "68-year-old man here for follow-up of hypertension, type 2 diabetes and hyperlipidemia, with ongoing right knee pain.",
+        "Taking lisinopril, metformin, atorvastatin and aspirin daily with no missed doses. Denies chest pain, shortness of breath, dizziness, polyuria or low blood sugar symptoms. Walking less because of the knee.",
+        "Right knee pain is 3/10 at rest and worse on stairs, with morning stiffness under 30 minutes. No recent injury, locking, giving way, fever or redness. Acetaminophen and home exercises give partial relief.",
+        "Allergies reviewed: penicillin, sulfamethoxazole.",
+      ].join("\n\n"),
+      objective: [
+        "Vitals: BP 134/84, HR 74, RR 16, Temp 98.3 F, SpO2 97%, Wt 211.8 lb (down 4.6 lb since June), Ht 70 in, BMI 30.4, pain 3/10.",
+        "General: well appearing, no distress.\nHeart: regular rate and rhythm, no murmur.\nLungs: clear bilaterally.\nExtremities: no edema.\nFeet: skin intact, pulses 2+, monofilament sensation normal.\nRight knee: medial joint line tenderness, crepitus, trace effusion, no warmth or redness, range of motion 0-115 degrees, ligaments stable.",
+        "Labs (Nov 2026): A1c 7.1%.",
+      ].join("\n\n"),
+      assessment: [
+        "1. Hypertension: improved from 142/88 in June, still slightly above goal of under 130/80.",
+        "2. Type 2 diabetes without complications: near goal, A1c 7.1%.",
+        "3. Primary osteoarthritis of the right knee: symptoms persist despite acetaminophen and exercises. No signs of infection.",
+        "4. Hyperlipidemia: tolerating atorvastatin.",
+      ].join("\n"),
+      plan: [
+        "1. Continue lisinopril 10 mg daily. Low-sodium diet and home BP log; adjust the dose next visit if the average stays above 130/80.",
+        "2. Continue metformin 500 mg twice daily. Repeat A1c in 3 months. Annual eye exam due; patient will schedule.",
+        "3. Right knee steroid injection today. Risks, benefits and alternatives discussed and verbal consent obtained. Time-out done, skin prepped, 40 mg triamcinolone with 4 mL 1% lidocaine injected by lateral approach. Tolerated well, no complications. Told to expect higher blood sugars for several days and to call for fever, redness or worsening pain. Avoid regular NSAID use.",
+        "4. Continue atorvastatin 20 mg nightly. Fasting lipid panel with next labs.",
+        "Return in 3 months, sooner if needed.",
+      ].join("\n"),
+      signedAt: at("2026-12-01T17:10:00Z"),
+      // All four are already on the problem list.
+      diagnoses: [
+        { sequence: 1, icd10Code: "I10", description: "Essential (primary) hypertension" },
+        { sequence: 2, icd10Code: "E11.9", description: "Type 2 diabetes mellitus without complications" },
+        { sequence: 3, icd10Code: "M17.11", description: "Unilateral primary osteoarthritis, right knee" },
+        { sequence: 4, icd10Code: "E78.5", description: "Hyperlipidemia, unspecified" },
+      ],
+      procedures: [
+        { cptCode: "99214", modifier: "25", description: "Established patient office visit, moderate complexity", linkedDiagnosisSequence: "1,2,3,4" },
+        { cptCode: "20610", modifier: "RT", description: "Large joint injection, right knee", linkedDiagnosisSequence: "3" },
+        // Billed per 10 mg: 4 units = 40 mg.
+        { cptCode: "J3301", description: "Triamcinolone acetonide injection, per 10 mg", units: 4, linkedDiagnosisSequence: "3" },
+      ],
+    },
+  ],
+  // Unfinished on purpose: no assessment, plan or billing codes yet.
+  "Sofia Ramirez": [
+    {
+      encounterDate: at("2026-12-18T15:30:00Z"),
+      visitType: "FOLLOW_UP",
+      chiefComplaint: "Follow-up of recurrent headaches",
+      subjective:
+        "Returns with a headache diary after the 11/20 visit. Reports 5 headaches in 4 weeks, one-sided and throbbing, lasting 4 to 8 hours, with light sensitivity and mild nausea. No aura, weakness, vision loss, fever or head injury. Ibuprofen helps if taken early. Triggers: poor sleep and skipped meals. Taking levothyroxine and sertraline daily.",
+      objective: "Alert, no distress. Neck supple. Cranial nerves II-XII intact, strength and gait normal. Vitals to be entered.",
+      diagnoses: [
+        { sequence: 1, icd10Code: "G43.909", description: "Migraine, unspecified, not intractable, without status migrainosus" },
+      ],
+      procedures: [],
+    },
+  ],
+};
+
 function getLocalDatabaseUrl(): string {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set.");
@@ -648,7 +725,7 @@ async function seed(prisma: PrismaClient) {
         update: {},
       });
 
-      await tx.clinicLocation.upsert({
+      const { id: locationId } = await tx.clinicLocation.upsert({
         where: { organizationId_name: { organizationId, name: LOCATION.name } },
         create: { ...LOCATION, organizationId },
         update: {},
@@ -887,6 +964,60 @@ async function seed(prisma: PrismaClient) {
         }
       }
 
+      // Sample encounters, added only while the patient has none.
+      for (const [fullName, encounters] of Object.entries(ENCOUNTERS)) {
+        const seedPatient = PATIENTS.find((p) => `${p.firstName} ${p.lastName}` === fullName);
+        if (!seedPatient) throw new Error(`Seed data is missing patient "${fullName}".`);
+        const patient = await tx.patient.findFirst({
+          where: {
+            organizationId,
+            firstName: seedPatient.firstName,
+            lastName: seedPatient.lastName,
+            dateOfBirth: seedPatient.dateOfBirth,
+          },
+          select: { id: true },
+        });
+        if (!patient) throw new Error(`Patient "${fullName}" was not found.`);
+        if ((await tx.encounter.count({ where: { organizationId, patientId: patient.id } })) > 0) continue;
+
+        for (const { signedAt, diagnoses, procedures, ...encounter } of encounters) {
+          const row = await tx.encounter.create({
+            data: {
+              ...encounter,
+              organizationId,
+              patientId: patient.id,
+              locationId,
+              providerId,
+              // organizationId comes from the encounter through the composite FK.
+              diagnoses: { create: diagnoses },
+              procedures: { create: procedures },
+            },
+          });
+          await audit("CREATE", "Encounter", row.id, {
+            before: null,
+            after: {
+              patientId: patient.id,
+              encounterDate: row.encounterDate.toISOString(),
+              visitType: row.visitType,
+              status: row.status,
+              diagnoses: diagnoses.map((d) => d.icd10Code),
+              procedures: procedures.map((p) => p.cptCode),
+            },
+          });
+
+          if (signedAt) {
+            await tx.encounter.update({
+              where: { organizationId_id: { organizationId, id: row.id } },
+              data: { status: "SIGNED", signedAt, signedByUserId: providerId },
+            });
+            await audit("UPDATE", "Encounter", row.id, {
+              before: { status: "DRAFT", signedAt: null, signedByUserId: null },
+              after: { status: "SIGNED", signedAt: signedAt.toISOString(), signedByUserId: providerId },
+            });
+          }
+        }
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -903,6 +1034,9 @@ async function seed(prisma: PrismaClient) {
         patientProblems: await tx.patientProblem.count({ where }),
         patientMedications: await tx.patientMedication.count({ where }),
         patientVitals: await tx.patientVital.count({ where }),
+        encounters: await tx.encounter.count({ where }),
+        encounterDiagnoses: await tx.encounterDiagnosis.count({ where }),
+        encounterProcedures: await tx.encounterProcedure.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

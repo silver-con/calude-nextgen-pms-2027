@@ -58,7 +58,7 @@ const NO_ROOMING = "You don't have permission to room patients or check eligibil
 const NO_PAYMENTS = "You don't have permission to take payments.";
 const NO_LINKS = "You don't have permission to manage payment links.";
 const NO_NOTES = "You don't have permission to write visit notes.";
-const STATUS_CHANGES: StatusChange[] = ["advance", "undo", "no-show", "cancel"];
+const STATUS_CHANGES: StatusChange[] = ["advance", "with-provider", "undo", "no-show", "cancel"];
 
 const invalid = (errors: ClinicalErrors) =>
   ({ ok: false, errors: { form: "Please fix the highlighted fields.", ...errors } }) as const;

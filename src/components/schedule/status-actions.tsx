@@ -5,6 +5,7 @@ import {
   canCancel,
   canCollectFor,
   canMarkNoShow,
+  canSkipToProvider,
   canVerifyEligibility,
   editMode,
   isRoomingStep,
@@ -54,6 +55,11 @@ export function StatusActions({
         <button type="button" disabled={disabled} onClick={() => onChange("advance")} className={MAIN_BUTTON}>
           {next.label}
         </button>
+      )}
+      {canManage && canSkipToProvider(status, isTelehealth) && (
+        <SmallButton disabled={disabled} onClick={() => onChange("with-provider")}>
+          With Provider
+        </SmallButton>
       )}
       {canRoom && canVerifyEligibility(status, isTelehealth) && (
         <button type="button" disabled={disabled} onClick={onVerify} className={MAIN_BUTTON}>

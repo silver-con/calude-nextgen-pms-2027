@@ -9,7 +9,7 @@ import { ProblemsCard } from "@/src/components/clinical/problems-card";
 import { VitalsCard } from "@/src/components/clinical/vitals-card";
 import { NoAccess } from "@/src/components/no-access";
 import { PatientChartHeader } from "@/src/components/patient-banner";
-import { EDIT_CLINICAL, loadClinicalProfile } from "@/src/lib/clinical";
+import { canRecordClinical, loadClinicalProfile, RECORD_CLINICAL } from "@/src/lib/clinical";
 import { localDateTimeIn } from "@/src/lib/clinical-input";
 import { todayIn } from "@/src/lib/patient-format";
 import {
@@ -55,7 +55,7 @@ async function ClinicalProfile({ params }: Pick<PageProps<"/patients/[patientId]
     getOrganizationTimezone(organizationId),
   ]);
   const today = todayIn(timeZone);
-  const canEdit = access.permissions.has(EDIT_CLINICAL);
+  const canEdit = canRecordClinical(access.permissions);
 
   return (
     <ClinicalProfileProvider initial={profile}>
@@ -68,7 +68,7 @@ async function ClinicalProfile({ params }: Pick<PageProps<"/patients/[patientId]
       {!canEdit && (
         <p className="mt-4 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
           <span className="font-semibold text-slate-800">View only.</span> Adding or changing clinical information needs
-          the <code className="rounded bg-slate-100 px-1">{EDIT_CLINICAL}</code> permission.
+          the <code className="rounded bg-slate-100 px-1">{RECORD_CLINICAL}</code> permission.
         </p>
       )}
       <div className="mt-5 grid items-start gap-5 lg:grid-cols-2">

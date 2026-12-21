@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
-import { RefreshOnReturn } from "@/src/components/billing/refresh-on-return";
+import { AutoRefresh } from "@/src/components/dashboard/auto-refresh";
 import { KpiCards } from "@/src/components/dashboard/kpi-cards";
+import { ReadyPatients } from "@/src/components/dashboard/ready-patients";
 import { RefreshButton } from "@/src/components/dashboard/refresh-button";
 import { Workqueues } from "@/src/components/dashboard/workqueues";
 import { formatLongDate } from "@/src/lib/appointment-format";
@@ -49,7 +50,7 @@ async function Dashboard() {
 
   return (
     <>
-      <RefreshOnReturn />
+      <AutoRefresh />
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Dashboard</h1>
@@ -65,6 +66,7 @@ async function Dashboard() {
         </p>
       ) : (
         <>
+          {data.readyPatients && <ReadyPatients patients={data.readyPatients} />}
           <KpiCards {...data} />
           <Workqueues data={data} />
         </>

@@ -8,6 +8,7 @@ import { listScheduleLocations, VIEW_SCHEDULE } from "./appointments";
 import type { Session } from "./auth";
 import { listReadyVisits, loadBillingTotals, VIEW_BILLING } from "./billing";
 import { zonedTimeToUtc } from "./clinical-input";
+import { type LocationAccess, getLocationAccess } from "./location-access";
 import { getNoteAccess } from "./encounters";
 import { todayIn } from "./patient-format";
 import { getOrganizationTimezone, VIEW_PATIENTS } from "./patients";
@@ -62,6 +63,50 @@ async function loadToday(organizationId: string) {
       provider: personName(provider),
     })),
   };
+}
+
+/** Patients waiting for a provider on any day, at the user's own locations: their own first, then by visit time. */
+async function loadReadyPatients(organizationId: string, userId: string, access: LocationAccess) {
+  const [locations, rows] = await Promise.all([
+    listScheduleLocations(organizationId),
+    prisma.appointment.findMany({
+      where: {
+        organizationId,
+        deletedAt: null,
+        status: { in: ["READY_FOR_PROVIDER", "PROCEDURE_DONE"] },
+        ...(access.all ? {} : { locationId: { in: access.ids } }),
+      },
+      orderBy: [{ startTime: "asc" }, { id: "asc" }],
+      select: {
+        id: true,
+        startTime: true,
+        visitType: true,
+        roomNumber: true,
+        status: true,
+        locationId: true,
+        patient: patientName,
+        provider: patientName,
+        encounter: { select: { id: true, deletedAt: true } },
+      },
+    }),
+  ]);
+  const byId = new Map(locations.map((item) => [item.id, item]));
+  return rows
+    .map(({ patient, provider, encounter, locationId, startTime, ...row }) => ({
+      ...row,
+      startTime: startTime.toISOString(),
+      timeZone: byId.get(locationId)!.timeZone,
+      isTelehealth: row.visitType === "TELEHEALTH" || byId.get(locationId)!.isTelehealth,
+      patient: personName(patient),
+      provider: personName(provider),
+      isMine: provider.id === userId,
+      // The note when there is one. It is started from the Schedule otherwise.
+      href:
+        encounter && !encounter.deletedAt
+          ? `/patients/${patient.id}/encounters/${encounter.id}`
+          : `/patients/${patient.id}`,
+    }))
+    .sort((a, b) => Number(b.isMine) - Number(a.isMine));
 }
 
 /** A result that no live correction has replaced. */
@@ -242,14 +287,18 @@ async function loadDeniedClaims(organizationId: string) {
 }
 
 /** Sections the user may not see are null, and their queries never run. */
-export async function loadDashboard({ organizationId }: Session, permissions: ReadonlySet<string>) {
+export async function loadDashboard({ organizationId, userId }: Session, permissions: ReadonlySet<string>) {
   const canOpenChart = permissions.has(VIEW_PATIENTS);
   const canBill = permissions.has(VIEW_BILLING);
   const notes = getNoteAccess(permissions);
   const zone = getOrganizationTimezone(organizationId);
-  const [timeZone, schedule, labs, draftNotes, priorAuths, documents, totals, ready, denied] = await Promise.all([
+  const [timeZone, schedule, readyPatients, labs, draftNotes, priorAuths, documents, totals, ready, denied] = await Promise.all([
     zone,
     permissions.has(VIEW_SCHEDULE) ? loadToday(organizationId) : null,
+    // For staff who write notes: they see the patients next.
+    permissions.has(VIEW_SCHEDULE) && notes.canEdit
+      ? getLocationAccess(userId, organizationId).then((access) => loadReadyPatients(organizationId, userId, access))
+      : null,
     notes.canView ? loadLabs(organizationId) : null,
     // Drafts are visible only to people who can write notes.
     notes.canEdit ? loadDraftNotes(organizationId, zone) : null,
@@ -263,6 +312,7 @@ export async function loadDashboard({ organizationId }: Session, permissions: Re
     today: todayIn(timeZone),
     canOpenChart,
     schedule,
+    readyPatients,
     labs,
     draftNotes,
     priorAuths,

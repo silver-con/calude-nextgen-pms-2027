@@ -8,8 +8,11 @@ import { ClinicalInputError } from "@/src/lib/clinical";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
 import type { DraftPayload, EncounterDetail } from "@/src/lib/encounter-format";
 import { parseAmendment, parseDraft, parseNewVisit } from "@/src/lib/encounter-input";
-import { addAmendment, createEncounter, getNoteAccess, saveDraft, signEncounter } from "@/src/lib/encounters";
+import { addAmendment, createEncounter, getNoteAccess, loadEncounter, saveDraft, signEncounter } from "@/src/lib/encounters";
+import { cancelTask, loadNoteTasks, orderTask } from "@/src/lib/encounter-tasks";
 import { getOrganizationTimezone } from "@/src/lib/patients";
+import type { NoteTasks } from "@/src/lib/task-format";
+import { parseTaskOrder } from "@/src/lib/task-input";
 
 const NO_EDIT = "You don't have permission to write visit notes.";
 const NO_SIGN = "Only an authorized signer can sign this note.";
@@ -97,5 +100,41 @@ export async function addAmendmentAction(
     if (!parsed.ok) return invalid(parsed.errors);
     const data = await addAmendment(session, patientId, encounterId, parsed.input);
     return { ok: true, data, notice: "Amendment added." };
+  });
+}
+
+// ─── Nurse tasks ────────────────────────────────────────────
+
+/** Timed updates while a draft is open, so the nurse's notes appear by themselves. */
+export async function loadNoteTasksAction(patientId: string, encounterId: string): Promise<ActionResult<NoteTasks>> {
+  return withNoteEditor("edit", "tasks", async ({ organizationId }) => {
+    if (!(await loadEncounter(organizationId, String(patientId), String(encounterId), true))) {
+      return invalid({ form: "Visit not found." });
+    }
+    return { ok: true, data: await loadNoteTasks(organizationId, encounterId) };
+  });
+}
+
+export async function orderTaskAction(
+  patientId: string,
+  encounterId: string,
+  formData: FormData,
+): Promise<ActionResult<NoteTasks>> {
+  return withNoteEditor("edit", "task", async (session) => {
+    const parsed = parseTaskOrder(formData);
+    if (!parsed.ok) return invalid(parsed.errors);
+    const data = await orderTask(session, String(patientId), String(encounterId), parsed.input);
+    return { ok: true, data, notice: `Ordered "${parsed.input.title}". It is now on the Nurse Station.` };
+  });
+}
+
+export async function cancelTaskAction(
+  patientId: string,
+  encounterId: string,
+  taskId: string,
+): Promise<ActionResult<NoteTasks>> {
+  return withNoteEditor("edit", "task", async (session) => {
+    const data = await cancelTask(session, String(patientId), String(encounterId), String(taskId));
+    return { ok: true, data, notice: "Task cancelled." };
   });
 }

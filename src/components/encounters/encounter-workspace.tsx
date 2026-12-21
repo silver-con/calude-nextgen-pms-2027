@@ -1,7 +1,11 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useState, useTransition } from "react";
-import { saveDraftAction, signEncounterAction } from "@/app/(app)/patients/[patientId]/encounters/actions";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useTransition } from "react";
+import {
+  loadNoteTasksAction,
+  saveDraftAction,
+  signEncounterAction,
+} from "@/app/(app)/patients/[patientId]/encounters/actions";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
 import {
   type EncounterDetail,
@@ -9,13 +13,17 @@ import {
   type Option,
   VISIT_TYPE_LABELS,
 } from "@/src/lib/encounter-format";
+import { isOpenTask, type NoteTasks } from "@/src/lib/task-format";
 import { ClinicalCard, Notice } from "../clinical/ui";
 import { INPUT_CLASS } from "../form-fields";
+import { useAutoRefresh } from "../use-auto-refresh";
 import { Amendments } from "./amendments";
 import { DiagnosisTable } from "./diagnosis-table";
 import { type DiagnosisRow, type DraftState, toDraftState, toPayload } from "./draft-state";
+import { NURSE_TASKS_ID, NurseTasksPanel } from "./nurse-tasks-panel";
 import { ProcedureTable } from "./procedure-table";
 import { SignDialog } from "./sign-dialog";
+import { SignLockBanner } from "./sign-lock-banner";
 import { SignedNote } from "./signed-note";
 import { SoapSections } from "./soap-sections";
 import { StatusBadge } from "./status-badge";
@@ -25,6 +33,7 @@ type Message = { tone: "error" | "info"; text: string } | null;
 type Props = {
   patientId: string;
   initial: EncounterDetail;
+  initialTasks: NoteTasks;
   canEdit: boolean;
   canSign: boolean;
   currentUser: Option;
@@ -40,13 +49,24 @@ type Props = {
  * return the fresh note, so nothing here reloads the page (a reload would
  * record a second VIEW in the audit log).
  */
-export function EncounterWorkspace({ initial, context, ...props }: Props) {
+export function EncounterWorkspace({ initial, initialTasks, context, ...props }: Props) {
   const [encounter, setEncounter] = useState(initial);
   const [message, setMessage] = useState<Message>(null);
   const [contextOpen, setContextOpen] = useState(false);
   useLayoutEffect(() => () => setContextOpen(false), []);
 
+  const [tasks, setTasks] = useState(initialTasks);
+  // Counts task saves, so an update asked for before one can't undo it on screen.
+  const taskSaves = useRef(0);
+
   const isDraft = encounter.status === "DRAFT";
+  /** Brings in the nurse's notes without touching the draft. */
+  async function refreshTasks() {
+    const asked = taskSaves.current;
+    const result = await loadNoteTasksAction(props.patientId, encounter.id).catch(() => null);
+    if (result?.ok && taskSaves.current === asked) setTasks(result.data);
+  }
+  useAutoRefresh(refreshTasks, isDraft && props.canEdit);
   function onSaved(saved: EncounterDetail, notice?: string) {
     setEncounter(saved);
     setMessage(notice ? { tone: "info", text: notice } : null);
@@ -64,10 +84,30 @@ export function EncounterWorkspace({ initial, context, ...props }: Props) {
         </button>
         {!isDraft && message && <Notice tone={message.tone}>{message.text}</Notice>}
         {isDraft ? (
-          <DraftEditor {...props} encounter={encounter} message={message} setMessage={setMessage} onSaved={onSaved} />
+          <DraftEditor
+            {...props}
+            encounter={encounter}
+            message={message}
+            setMessage={setMessage}
+            onSaved={onSaved}
+            tasks={tasks}
+            onTasksChange={(fresh) => {
+              taskSaves.current += 1;
+              setTasks(fresh);
+            }}
+            onSignRefused={refreshTasks}
+          />
         ) : (
           <>
             <SignedNote encounter={encounter} timeZone={props.timeZone} />
+            {tasks.tasks.length > 0 && (
+              <NurseTasksPanel
+                patientId={props.patientId}
+                encounterId={encounter.id}
+                data={tasks}
+                timeZone={props.timeZone}
+              />
+            )}
             <Amendments
               patientId={props.patientId}
               encounter={encounter}
@@ -142,11 +182,17 @@ function DraftEditor({
   message,
   setMessage,
   onSaved,
-}: Omit<Props, "initial" | "context" | "canEdit"> & {
+  tasks,
+  onTasksChange,
+  onSignRefused,
+}: Omit<Props, "initial" | "initialTasks" | "context" | "canEdit"> & {
   encounter: EncounterDetail;
   message: Message;
   setMessage: (message: Message) => void;
   onSaved: (encounter: EncounterDetail, notice?: string) => void;
+  tasks: NoteTasks;
+  onTasksChange: (tasks: NoteTasks) => void;
+  onSignRefused: () => void;
 }) {
   const [draft, setDraft] = useState(() => toDraftState(encounter, timeZone));
   const [errors, setErrors] = useState<ClinicalErrors>({});
@@ -197,12 +243,15 @@ function DraftEditor({
         onSaved(result.data, result.notice);
       } else {
         setErrors(result.errors);
+        // A task may have been ordered elsewhere since the last update.
+        if (action === signEncounterAction) onSignRefused();
         setMessage({ tone: "error", text: result.errors.form ?? "Couldn't save the note." });
       }
     });
   }
 
   const id = `note-${encounter.id}`;
+  const openTasks = tasks.tasks.filter(isOpenTask);
   const provider = providers.find((option) => option.id === draft.providerId);
 
   return (
@@ -267,8 +316,22 @@ function DraftEditor({
         />
       </fieldset>
 
+      <NurseTasksPanel
+        patientId={patientId}
+        encounterId={encounter.id}
+        data={tasks}
+        timeZone={timeZone}
+        onChange={onTasksChange}
+      />
+
       <div className="sticky bottom-0 z-10 rounded-t-lg border border-slate-200 bg-white px-5 py-3 shadow-[0_-4px_12px_rgb(15_23_42/0.06)]">
         {message && <Notice tone={message.tone}>{message.text}</Notice>}
+        {openTasks.length > 0 && (
+          <SignLockBanner
+            tasks={openTasks}
+            onShow={() => document.getElementById(NURSE_TASKS_ID)?.scrollIntoView({ block: "start" })}
+          />
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p role="status" className={`text-sm ${dirty ? "font-medium text-amber-800" : "text-slate-500"}`}>
             {pending ? "Saving…" : dirty ? "Unsaved changes" : "All changes saved"}
@@ -285,7 +348,7 @@ function DraftEditor({
             </button>
             <button
               type="button"
-              disabled={pending || !canSign}
+              disabled={pending || !canSign || openTasks.length > 0}
               onClick={() => setSigning(true)}
               className="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
             >
@@ -295,7 +358,7 @@ function DraftEditor({
         </div>
       </div>
 
-      {signing && (
+      {signing && openTasks.length === 0 && (
         <SignDialog
           missing={missingToSign(draft)}
           problems={draft.diagnoses.filter((row) => row.addToProblemList).map((row) => row.icd10Code)}

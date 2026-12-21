@@ -20,8 +20,13 @@ import { type AllergyInput, dateFromIso, type MedicationInput, type ProblemInput
 import { toIsoDate } from "./patient-format";
 import { type DbClient, prisma } from "./prisma";
 
-/** Adding or changing clinical items. Viewing needs only patient.view. */
+/** Writing notes, lab orders and prescriptions. */
 export const EDIT_CLINICAL = "soap.edit";
+export const RECORD_CLINICAL = "clinical.record";
+/** Either one allows changing the Clinical Profile. Viewing needs only patient.view. */
+const PROFILE_EDITORS = [RECORD_CLINICAL, EDIT_CLINICAL];
+export const canRecordClinical = (permissions: ReadonlySet<string>) =>
+  PROFILE_EDITORS.some((key) => permissions.has(key));
 
 const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const STALE_MESSAGE = "Someone else changed this item after the page loaded. Reload the page to see the latest version.";
@@ -194,9 +199,15 @@ export async function loadClinicalProfile(organizationId: string, patientId: str
 /**
  * Runs a clinical change in one transaction. Changes to one patient run one at
  * a time (the patient row is locked), so stale checks and "before" values stay
- * accurate. The edit permission is checked again inside the transaction.
+ * accurate. The permission is checked again inside the transaction: the user
+ * needs one of `allowed`.
  */
-export async function withPatientLock<T>(session: Session, patientId: string, work: (tx: Tx) => Promise<T>): Promise<T> {
+export async function withPatientLock<T>(
+  session: Session,
+  patientId: string,
+  work: (tx: Tx) => Promise<T>,
+  allowed: readonly string[] = [EDIT_CLINICAL],
+): Promise<T> {
   const { organizationId } = session;
   if (!UUID_PATTERN.test(patientId)) throw new ClinicalInputError("Patient not found.");
 
@@ -209,13 +220,16 @@ export async function withPatientLock<T>(session: Session, patientId: string, wo
       if (locked.length === 0) throw new ClinicalInputError("Patient not found.");
 
       const permissions = await getEffectivePermissions(session.userId, organizationId, tx);
-      if (!permissions.has(EDIT_CLINICAL)) throw new ForbiddenError(EDIT_CLINICAL);
+      if (!allowed.some((key) => permissions.has(key))) throw new ForbiddenError(allowed[0]);
       return work(tx);
     });
   } catch (error) {
     throw toInputError(error);
   }
 }
+
+const withProfileLock = <T>(session: Session, patientId: string, work: (tx: Tx) => Promise<T>) =>
+  withPatientLock(session, patientId, work, PROFILE_EDITORS);
 
 /** Turns known database rejections into messages staff can act on. */
 function toInputError(error: unknown): unknown {
@@ -276,7 +290,7 @@ const NKDA_CLEARED = "NKDA was cleared because the patient now has an active dru
 
 export async function addAllergy(session: Session, patientId: string, input: AllergyInput) {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const clearedNkda = input.allergenType === "MEDICATION" && (await clearNkdaFor(tx, session, patientId));
     const row = await tx.patientAllergy.create({
       data: {
@@ -308,7 +322,7 @@ export async function setAllergyStatus(
 ) {
   const { organizationId } = session;
   if (!UUID_PATTERN.test(allergyId)) throw new ClinicalInputError("Allergy not found.");
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const current = await tx.patientAllergy.findFirst({
       where: { id: allergyId, organizationId, patientId, deletedAt: null },
       select: { status: true, allergenType: true, updatedAt: true },
@@ -331,7 +345,7 @@ export async function setAllergyStatus(
 /** Marks (on) or clears (off) No Known Drug Allergies. */
 export async function setNkda(session: Session, patientId: string, on: boolean) {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const patient = await tx.patient.findFirstOrThrow({
       where: { id: patientId, organizationId },
       select: { nkdaRecordedAt: true, nkdaRecordedByUserId: true },
@@ -364,7 +378,7 @@ export async function setNkda(session: Session, patientId: string, on: boolean) 
 
 export async function addProblem(session: Session, patientId: string, input: ProblemInput) {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const row = await tx.patientProblem.create({
       data: {
         organizationId,
@@ -393,7 +407,7 @@ export async function setProblemStatus(
 ) {
   const { organizationId } = session;
   if (!UUID_PATTERN.test(problemId)) throw new ClinicalInputError("Problem not found.");
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const current = await tx.patientProblem.findFirst({
       where: { id: problemId, organizationId, patientId, deletedAt: null },
       select: { status: true, onsetDate: true, resolvedDate: true, updatedAt: true },
@@ -427,7 +441,7 @@ export async function setProblemStatus(
 
 export async function addMedication(session: Session, patientId: string, input: MedicationInput) {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const row = await tx.patientMedication.create({
       data: {
         organizationId,
@@ -458,7 +472,7 @@ export async function setMedicationStatus(
 ) {
   const { organizationId } = session;
   if (!UUID_PATTERN.test(medicationId)) throw new ClinicalInputError("Medication not found.");
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const current = await tx.patientMedication.findFirst({
       where: { id: medicationId, organizationId, patientId, deletedAt: null },
       select: { status: true, startDate: true, endDate: true, updatedAt: true },
@@ -490,7 +504,7 @@ export async function setMedicationStatus(
 
 export async function recordVital(session: Session, patientId: string, input: VitalInput) {
   const { organizationId } = session;
-  return withPatientLock(session, patientId, async (tx) => {
+  return withProfileLock(session, patientId, async (tx) => {
     const row = await tx.patientVital.create({
       data: { organizationId, patientId, recordedByUserId: session.userId, ...input },
       select: { id: true, bmi: true },

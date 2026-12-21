@@ -24,6 +24,7 @@ import type {
 } from "./encounter-input";
 import { listProviders, VIEW_PATIENTS } from "./patients";
 import { type DbClient, prisma } from "./prisma";
+import { OPEN_TASK, openTasksText } from "./task-format";
 
 export const VIEW_NOTES = "soap.view";
 export const EDIT_NOTES = EDIT_CLINICAL;
@@ -168,7 +169,7 @@ export function listLocations(organizationId: string, keepId?: string): Promise<
 // ─── Saving ─────────────────────────────────────────────────
 
 /** Reads permissions inside the transaction, so a revoked permission stops the save. */
-async function requireNoteAccess(tx: Tx, session: Session, need: "edit" | "sign") {
+export async function requireNoteAccess(tx: Tx, session: Session, need: "edit" | "sign") {
   const permissions = await getEffectivePermissions(session.userId, session.organizationId, tx);
   const required = [VIEW_PATIENTS, VIEW_NOTES, EDIT_NOTES, ...(need === "sign" ? [SIGN_NOTES] : [])];
   for (const key of required) if (!permissions.has(key)) throw new ForbiddenError(key);
@@ -438,14 +439,12 @@ export async function signEncounter(
 
     await applyDraft(tx, session, patientId, encounterId, input, expectedUpdatedAt, timeZone);
     // The database has the final say. Any change to a task locks the note.
-    const openTasks = await tx.encounterTask.count({
-      where: { organizationId, encounterId, deletedAt: null, status: { in: ["PENDING", "IN_PROGRESS"] } },
+    const openTasks = await tx.encounterTask.findMany({
+      where: { organizationId, encounterId, deletedAt: null, status: { in: OPEN_TASK } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      select: { title: true },
     });
-    if (openTasks > 0) {
-      throw new ClinicalInputError(
-        `This note can't be signed yet: ${openTasks} clinical task${openTasks === 1 ? " is" : "s are"} still open. Complete or cancel ${openTasks === 1 ? "it" : "them"} first.`,
-      );
-    }
+    if (openTasks.length > 0) throw new ClinicalInputError(`This note can't be signed yet. ${openTasksText(openTasks)}`);
     const signedAt = new Date();
     await tx.encounter.update({
       where: { organizationId_id: { organizationId, id: encounterId } },

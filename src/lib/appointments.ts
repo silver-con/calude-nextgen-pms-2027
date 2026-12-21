@@ -9,6 +9,7 @@ import {
   type AppointmentItem,
   canCancel,
   canMarkNoShow,
+  canSkipToProvider,
   canStartNote,
   DURATIONS,
   editMode,
@@ -712,6 +713,9 @@ function statusUpdate(
       if (!step) break;
       return { status: step.to, ...(step.to === "CHECKED_IN" ? { checkedInAt: new Date() } : {}) };
     }
+    case "with-provider":
+      if (canSkipToProvider(status, isTelehealth)) return { status: "WITH_PROVIDER" };
+      break;
     case "undo": {
       const to = previousStatus(status, current.checkedInAt !== null, isTelehealth);
       if (!to) break;

@@ -14,7 +14,7 @@ export function RoomSelector({
   onChoose,
   onClose,
 }: {
-  appointment: AppointmentItem;
+  appointment: Pick<AppointmentItem, "id" | "roomId" | "location">;
   submitLabel: string;
   busy: boolean;
   onChoose: (roomId: string) => void;

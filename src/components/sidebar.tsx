@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { NURSE_STATION_PERMISSIONS } from "@/src/lib/task-format";
 
 type NavItem = {
   label: string;
@@ -11,6 +12,8 @@ type NavItem = {
   noPrefetch?: boolean;
   /** Hidden from users who lack this permission. Items without one are for all staff. */
   permission?: string;
+  /** Hidden from users who have none of these. */
+  anyPermission?: readonly string[];
 };
 
 const SECTIONS: { title: string; items: NavItem[] }[] = [
@@ -20,6 +23,7 @@ const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: "Dashboard", href: "/", noPrefetch: true },
       { label: "Patients", href: "/patients", permission: "patient.view" },
       { label: "Schedule", href: "/schedule", noPrefetch: true, permission: "schedule.view" },
+      { label: "Nurse Station", href: "/nurse", noPrefetch: true, anyPermission: NURSE_STATION_PERMISSIONS },
       { label: "Billing", href: "/billing", permission: "billing.view" },
     ],
   },
@@ -57,7 +61,11 @@ export function Sidebar({
   const pathname = usePathname();
   const sections = (isPlatformAdmin ? PLATFORM_SECTIONS : SECTIONS).map(({ title, items }) => ({
     title,
-    items: items.filter(({ permission }) => !permission || permissions.includes(permission)),
+    items: items.filter(
+      ({ permission, anyPermission }) =>
+        (!permission || permissions.includes(permission)) &&
+        (!anyPermission || anyPermission.some((key) => permissions.includes(key))),
+    ),
   })).filter(({ items }) => items.length > 0);
 
   // Only the closest match, because one item's address can start with another's.

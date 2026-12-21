@@ -8,6 +8,7 @@ import { NoAccess } from "@/src/components/no-access";
 import { PatientChartHeader } from "@/src/components/patient-banner";
 import { loadClinicalProfile } from "@/src/lib/clinical";
 import { getNoteAccess, listLocations, loadEncounter, VIEW_NOTES } from "@/src/lib/encounters";
+import { loadNoteTasks } from "@/src/lib/encounter-tasks";
 import { todayIn } from "@/src/lib/patient-format";
 import {
   EDIT_PATIENTS,
@@ -60,8 +61,9 @@ async function EncounterNote({ params }: Pick<Props, "params">) {
   if (!patient) notFound();
 
   const isEditable = notes.canEdit && encounter.status === "DRAFT";
-  const [profile, timeZone, providers, locations] = await Promise.all([
+  const [profile, tasks, timeZone, providers, locations] = await Promise.all([
     loadClinicalProfile(organizationId, patient.id),
+    loadNoteTasks(organizationId, encounter.id),
     getOrganizationTimezone(organizationId),
     isEditable ? listProviders(organizationId, encounter.provider.id) : [],
     isEditable ? listLocations(organizationId, encounter.location.id) : [],
@@ -87,6 +89,7 @@ async function EncounterNote({ params }: Pick<Props, "params">) {
         key={`${session.userId}:${encounter.id}:${encounter.updatedAt}`}
         patientId={patient.id}
         initial={encounter}
+        initialTasks={tasks}
         canEdit={notes.canEdit}
         canSign={notes.canSign}
         currentUser={{ id: session.userId, name: `${session.firstName} ${session.lastName}` }}

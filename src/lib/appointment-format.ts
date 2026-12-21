@@ -45,25 +45,32 @@ const NEXT_STEP: Partial<Record<AppointmentStatus, Step>> = {
   SCHEDULED: { to: "CONFIRMED", label: "Confirm" },
   CONFIRMED: { to: "CHECKED_IN", label: "Check In" },
   CHECKED_IN: { to: "IN_ROOM", label: "Room" },
-  IN_ROOM: { to: "WITH_PROVIDER", label: "With Provider" },
+  IN_ROOM: { to: "READY_FOR_PROVIDER", label: "Ready for Provider" },
+  READY_FOR_PROVIDER: { to: "WITH_PROVIDER", label: "With Provider" },
+  PROCEDURE_DONE: { to: "WITH_PROVIDER", label: "With Provider" },
   WITH_PROVIDER: { to: "COMPLETED", label: "Complete" },
 };
 
 /**
- * The one-click flow: where a visit goes next, and the button's label. The
- * nurse statuses get their steps with their own screens. Telehealth visits are
- * confirmed by the eligibility step or a paid link, and skip the room.
+ * The one-click flow: where a visit goes next, and the button's label.
+ * Telehealth visits are confirmed by the eligibility step or a paid link, and
+ * skip the room. Needs Procedure has no step: completing or cancelling the
+ * nurse's tasks moves the visit on.
  */
 export function nextStep(status: AppointmentStatus, isTelehealth: boolean): Step | null {
   if (isTelehealth && status === "SCHEDULED") return null;
-  if (isTelehealth && status === "CHECKED_IN") return { to: "WITH_PROVIDER", label: "With Provider" };
+  if (isTelehealth && status === "CHECKED_IN") return NEXT_STEP.IN_ROOM!;
   return NEXT_STEP[status] ?? null;
 }
+
+/** The provider can walk in before anyone marks the patient ready. */
+export const canSkipToProvider = (status: AppointmentStatus, isTelehealth: boolean) =>
+  status === (isTelehealth ? "CHECKED_IN" : "IN_ROOM");
 
 /**
  * One step back. A cancelled visit returns to Checked In if the patient had
  * arrived. An unpaid link is withdrawn instead of undone, so Awaiting Payment
- * has no step back here.
+ * has no step back here. Neither has Procedure Done: completed tasks are final.
  */
 export function previousStatus(
   status: AppointmentStatus,
@@ -75,6 +82,7 @@ export function previousStatus(
     case "SCHEDULED":
     case "PENDING_ELIGIBILITY":
     case "AWAITING_PAYMENT":
+    case "PROCEDURE_DONE":
       return null;
     case "CONFIRMED":
     case "NO_SHOW":
@@ -88,8 +96,6 @@ export function previousStatus(
       return isTelehealth ? "CHECKED_IN" : "IN_ROOM";
     case "NEEDS_PROCEDURE":
       return "WITH_PROVIDER";
-    case "PROCEDURE_DONE":
-      return "NEEDS_PROCEDURE";
     case "COMPLETED":
       return "WITH_PROVIDER";
     case "CANCELLED":
@@ -97,9 +103,10 @@ export function previousStatus(
   }
 }
 
-/** Moving a patient in or out of a room is also open to staff with rooming.manage. */
+const INTAKE: AppointmentStatus[] = ["CHECKED_IN", "IN_ROOM", "READY_FOR_PROVIDER"];
+/** Moving a patient between check-in, a room and ready is also open to staff with rooming.manage. */
 export const isRoomingStep = (from: AppointmentStatus, to: AppointmentStatus) =>
-  (from === "CHECKED_IN" && to === "IN_ROOM") || (from === "IN_ROOM" && to === "CHECKED_IN");
+  from !== to && INTAKE.includes(from) && INTAKE.includes(to);
 
 /** Telehealth visits still waiting for someone to check eligibility. */
 export const canVerifyEligibility = (status: AppointmentStatus, isTelehealth: boolean) =>
@@ -121,7 +128,10 @@ export const ROOMED: AppointmentStatus[] = [
   "PROCEDURE_DONE",
 ];
 export const CLOSED_STATUSES: AppointmentStatus[] = ["COMPLETED", "NO_SHOW", "CANCELLED"];
-const IN_CLINIC: AppointmentStatus[] = ["CHECKED_IN", ...ROOMED];
+export const IN_CLINIC: AppointmentStatus[] = ["CHECKED_IN", ...ROOMED];
+/** The nurse can be sent a patient who is in a room and not already waiting for one. */
+export const canSendToNurse = (status: AppointmentStatus, isTelehealth: boolean) =>
+  !isTelehealth && ROOMED.includes(status) && status !== "NEEDS_PROCEDURE";
 /** In-clinic visits need a room in these (database rule). Telehealth visits never do. */
 export const needsRoom = (status: AppointmentStatus) => ROOMED.includes(status) || status === "COMPLETED";
 
@@ -138,7 +148,7 @@ export const canCancel = (status: AppointmentStatus) => editMode(status) !== nul
 /** A note can be linked only after check-in. */
 export const canStartNote = (status: AppointmentStatus) => IN_CLINIC.includes(status) || status === "COMPLETED";
 
-export type StatusChange = "advance" | "undo" | "no-show" | "cancel";
+export type StatusChange = "advance" | "with-provider" | "undo" | "no-show" | "cancel";
 
 // ─── Data sent to the browser ───────────────────────────────
 

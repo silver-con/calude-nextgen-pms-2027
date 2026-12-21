@@ -1,6 +1,6 @@
 "use server";
 
-// Clinical Profile saves. Each one checks soap.edit here and again inside its
+// Clinical Profile saves. Each one checks clinical.record or soap.edit here and again inside its
 // transaction, and returns the section's fresh data instead of re-rendering
 // the page, so a save never records an extra VIEW.
 import { ForbiddenError, getCurrentSession, getEffectivePermissions, type Session } from "@/src/lib/auth";
@@ -8,8 +8,8 @@ import {
   addAllergy,
   addMedication,
   addProblem,
+  canRecordClinical,
   ClinicalInputError,
-  EDIT_CLINICAL,
   recordVital,
   setAllergyStatus,
   setMedicationStatus,
@@ -49,7 +49,7 @@ async function withEditor<T>(
   const session = await getCurrentSession();
   if (!session) return fail("You are not signed in.");
   const permissions = await getEffectivePermissions(session.userId, session.organizationId);
-  if (!permissions.has(EDIT_CLINICAL)) return fail(NO_PERMISSION);
+  if (!canRecordClinical(permissions)) return fail(NO_PERMISSION);
 
   try {
     const timezone = await getOrganizationTimezone(session.organizationId);

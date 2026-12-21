@@ -908,6 +908,75 @@ const LAB_ORDERS: Record<string, SeedLabOrder> = {
   },
 };
 
+// Sample prescriptions, keyed by "First Last" and linked to the sample visit on
+// `encounterDate`. The pharmacy is copied from the patient's preferred one.
+// Each starts as a DRAFT. One with `signed` is linked to the patient's active
+// medication, signed by the Provider and accepted by the pharmacy; one without
+// stays a DRAFT. RxNorm and NDC codes were checked against NLM RxNav.
+type SeedPrescription = {
+  encounterDate: Date;
+  rx: Pick<
+    Prisma.PrescriptionUncheckedCreateInput,
+    | "medicationName"
+    | "genericName"
+    | "rxNormCode"
+    | "ndcCode"
+    | "strength"
+    | "dosageForm"
+    | "route"
+    | "deaSchedule"
+    | "sig"
+    | "quantity"
+    | "quantityUnit"
+    | "daysSupply"
+    | "refills"
+    | "pharmacyNotes"
+  >;
+  signed?: { signedAt: Date; pharmacyAcceptedAt: Date };
+};
+
+const PRESCRIPTIONS: Record<string, SeedPrescription> = {
+  // Renews the lisinopril continued at the December 1 visit.
+  "Robert Thompson": {
+    encounterDate: at("2026-12-01T16:00:00Z"),
+    rx: {
+      medicationName: "Lisinopril 10 mg oral tablet",
+      genericName: "Lisinopril",
+      rxNormCode: "314076",
+      ndcCode: "00143971401",
+      strength: "10 mg",
+      dosageForm: "Tablet",
+      route: "ORAL",
+      deaSchedule: "NON_CONTROLLED",
+      sig: "Take 1 tablet by mouth once daily in the morning.",
+      quantity: 90,
+      quantityUnit: "Tablets",
+      daysSupply: 90,
+      refills: 1,
+    },
+    signed: { signedAt: at("2026-12-01T17:12:00Z"), pharmacyAcceptedAt: at("2026-12-01T17:14:00Z") },
+  },
+  // Not signed on purpose, to test signing. It has no linked medication yet,
+  // because signing adds one.
+  "Sofia Ramirez": {
+    encounterDate: at("2026-12-18T15:30:00Z"),
+    rx: {
+      medicationName: "Sumatriptan 50 mg oral tablet",
+      genericName: "Sumatriptan succinate",
+      rxNormCode: "313161",
+      strength: "50 mg",
+      dosageForm: "Tablet",
+      route: "ORAL",
+      deaSchedule: "NON_CONTROLLED",
+      sig: "Take 1 tablet by mouth at the start of a migraine. If it returns, may repeat once after 2 hours. No more than 2 tablets in 24 hours.",
+      quantity: 9,
+      quantityUnit: "Tablets",
+      daysSupply: 30,
+      refills: 2,
+    },
+  },
+};
+
 /** A wall-clock time at the clinic, `dayOffset` days from today, as UTC. */
 function clinicTime(dayOffset: number, time: string, timeZone: string): Date {
   const day = new Date(`${localDateTimeIn(timeZone).slice(0, 10)}T00:00:00Z`);
@@ -1564,6 +1633,115 @@ async function seed(prisma: PrismaClient) {
         }
       }
 
+      // Sample prescriptions, added only while the patient has none.
+      const auditRx = (action: "CREATE" | "UPDATE", resourceId: string, changes: Prisma.InputJsonObject) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: providerId,
+            actorRole: "Provider",
+            action,
+            resourceType: "Prescription",
+            resourceId,
+            userAgent: "prisma-seed",
+            changes,
+          },
+        });
+
+      for (const [fullName, sample] of Object.entries(PRESCRIPTIONS)) {
+        const [firstName, lastName] = fullName.split(" ");
+        const encounter = await tx.encounter.findFirst({
+          where: { organizationId, encounterDate: sample.encounterDate, deletedAt: null, patient: { firstName, lastName } },
+          select: {
+            id: true,
+            patientId: true,
+            patient: {
+              select: {
+                preferredPharmacyName: true,
+                preferredPharmacyNcpdpId: true,
+                preferredPharmacyPhone: true,
+                preferredPharmacyAddress: true,
+              },
+            },
+          },
+        });
+        if (!encounter) {
+          console.log(`Skipped the sample prescription for ${fullName}: the sample visit was not found.`);
+          continue;
+        }
+        const { patientId, patient } = encounter;
+        if ((await tx.prescription.count({ where: { organizationId, patientId } })) > 0) continue;
+
+        const { rx, signed } = sample;
+        const medication = signed
+          ? await tx.patientMedication.findFirst({
+              where: { organizationId, patientId, rxNormCode: rx.rxNormCode, status: "ACTIVE", deletedAt: null },
+              select: { id: true },
+            })
+          : null;
+        if (signed && !medication) {
+          console.log(`Skipped the sample prescription for ${fullName}: the medication is no longer active.`);
+          continue;
+        }
+
+        const { lastValue } = await tx.organizationSequence.upsert({
+          where: { organizationId_key: { organizationId, key: "RX" } },
+          create: { organizationId, key: "RX", lastValue: 1001 },
+          update: { lastValue: { increment: 1 } },
+        });
+        const prescription = await tx.prescription.create({
+          data: {
+            ...rx,
+            organizationId,
+            rxNumber: `RX-${String(lastValue).padStart(6, "0")}`,
+            patientId,
+            encounterId: encounter.id,
+            prescriberId: providerId,
+            locationId,
+            pharmacyName: patient.preferredPharmacyName,
+            pharmacyNcpdpId: patient.preferredPharmacyNcpdpId,
+            pharmacyPhone: patient.preferredPharmacyPhone,
+            pharmacyAddress: patient.preferredPharmacyAddress,
+            createdByUserId: providerId,
+          },
+        });
+        await auditRx("CREATE", prescription.id, {
+          before: null,
+          after: {
+            rxNumber: prescription.rxNumber,
+            patientId,
+            encounterId: encounter.id,
+            medicationName: prescription.medicationName,
+            sig: prescription.sig,
+            quantity: Number(prescription.quantity),
+            refills: prescription.refills,
+            pharmacyName: prescription.pharmacyName,
+            status: "DRAFT",
+          },
+        });
+        if (!signed || !medication) continue;
+
+        const updateRx = async (
+          before: Prisma.InputJsonObject & { status: string },
+          data: Pick<
+            Prisma.PrescriptionUncheckedUpdateInput,
+            "status" | "signedAt" | "signedByUserId" | "patientMedicationId" | "pharmacyAcceptedAt"
+          >,
+        ) => {
+          await tx.prescription.update({ where: { organizationId_id: { organizationId, id: prescription.id } }, data });
+          // JSON round trip turns dates into ISO strings.
+          await auditRx("UPDATE", prescription.id, { before, after: JSON.parse(JSON.stringify(data)) });
+        };
+        await updateRx(
+          { status: "DRAFT", signedAt: null, signedByUserId: null, patientMedicationId: null },
+          { status: "SIGNED_SENT", signedAt: signed.signedAt, signedByUserId: providerId, patientMedicationId: medication.id },
+        );
+        await updateRx(
+          { status: "SIGNED_SENT", pharmacyAcceptedAt: null },
+          { status: "PHARMACY_ACCEPTED", pharmacyAcceptedAt: signed.pharmacyAcceptedAt },
+        );
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -1593,6 +1771,7 @@ async function seed(prisma: PrismaClient) {
         labOrders: await tx.labOrder.count({ where }),
         labOrderTests: await tx.labOrderTest.count({ where }),
         labResultItems: await tx.labResultItem.count({ where }),
+        prescriptions: await tx.prescription.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

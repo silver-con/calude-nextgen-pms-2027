@@ -189,6 +189,22 @@ enum LabAbnormalFlag {
   ABNORMAL
 }
 
+enum DeaSchedule {
+  NON_CONTROLLED
+  SCHEDULE_II
+  SCHEDULE_III
+  SCHEDULE_IV
+  SCHEDULE_V
+}
+
+enum PrescriptionStatus {
+  DRAFT
+  SIGNED_SENT
+  PHARMACY_ACCEPTED
+  CANCELLED
+  DISCONTINUED
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -236,6 +252,7 @@ model Organization {
   labOrders             LabOrder[]
   labOrderTests         LabOrderTest[]
   labResultItems        LabResultItem[]
+  prescriptions         Prescription[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -266,6 +283,7 @@ model ClinicLocation {
   scheduleRules ProviderScheduleRule[]
   superbills    Superbill[]
   labOrders     LabOrder[]
+  prescriptions Prescription[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -297,28 +315,31 @@ model User {
   /// Composite FK: a user's role must belong to the same organization.
   role         Role         @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict)
 
-  permissionOverrides  UserPermissionOverride[] @relation("OverrideTarget")
-  overridesChanged     UserPermissionOverride[] @relation("OverrideChangedBy")
-  auditLogs            AuditLog[]
-  primaryPatients      Patient[]                @relation("PatientPrimaryProvider")
-  nkdaPatients         Patient[]                @relation("PatientNkdaRecordedBy")
-  allergiesRecorded    PatientAllergy[]         @relation("AllergyRecordedBy")
-  problemsRecorded     PatientProblem[]         @relation("ProblemRecordedBy")
-  medicationsRecorded  PatientMedication[]      @relation("MedicationRecordedBy")
-  vitalsRecorded       PatientVital[]           @relation("VitalRecordedBy")
-  encountersProvided   Encounter[]              @relation("EncounterProvider")
-  encountersSigned     Encounter[]              @relation("EncounterSignedBy")
-  encounterAmendments  EncounterAmendment[]     @relation("EncounterAmendedBy")
-  appointmentsProvided Appointment[]            @relation("AppointmentProvider")
-  appointmentsCreated  Appointment[]            @relation("AppointmentCreatedBy")
-  scheduleRules        ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
-  superbillsProvided   Superbill[]              @relation("SuperbillProvider")
-  superbillsCreated    Superbill[]              @relation("SuperbillCreatedBy")
-  billingTransactions  BillingTransaction[]     @relation("BillingTransactionRecordedBy")
-  labOrdersOrdered     LabOrder[]               @relation("LabOrderOrderingProvider")
-  labOrdersReviewed    LabOrder[]               @relation("LabOrderReviewedBy")
-  labOrdersCreated     LabOrder[]               @relation("LabOrderCreatedBy")
-  labResultsRecorded   LabResultItem[]          @relation("LabResultRecordedBy")
+  permissionOverrides     UserPermissionOverride[] @relation("OverrideTarget")
+  overridesChanged        UserPermissionOverride[] @relation("OverrideChangedBy")
+  auditLogs               AuditLog[]
+  primaryPatients         Patient[]                @relation("PatientPrimaryProvider")
+  nkdaPatients            Patient[]                @relation("PatientNkdaRecordedBy")
+  allergiesRecorded       PatientAllergy[]         @relation("AllergyRecordedBy")
+  problemsRecorded        PatientProblem[]         @relation("ProblemRecordedBy")
+  medicationsRecorded     PatientMedication[]      @relation("MedicationRecordedBy")
+  vitalsRecorded          PatientVital[]           @relation("VitalRecordedBy")
+  encountersProvided      Encounter[]              @relation("EncounterProvider")
+  encountersSigned        Encounter[]              @relation("EncounterSignedBy")
+  encounterAmendments     EncounterAmendment[]     @relation("EncounterAmendedBy")
+  appointmentsProvided    Appointment[]            @relation("AppointmentProvider")
+  appointmentsCreated     Appointment[]            @relation("AppointmentCreatedBy")
+  scheduleRules           ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
+  superbillsProvided      Superbill[]              @relation("SuperbillProvider")
+  superbillsCreated       Superbill[]              @relation("SuperbillCreatedBy")
+  billingTransactions     BillingTransaction[]     @relation("BillingTransactionRecordedBy")
+  labOrdersOrdered        LabOrder[]               @relation("LabOrderOrderingProvider")
+  labOrdersReviewed       LabOrder[]               @relation("LabOrderReviewedBy")
+  labOrdersCreated        LabOrder[]               @relation("LabOrderCreatedBy")
+  labResultsRecorded      LabResultItem[]          @relation("LabResultRecordedBy")
+  prescriptionsPrescribed Prescription[]           @relation("PrescriptionPrescriber")
+  prescriptionsSigned     Prescription[]           @relation("PrescriptionSignedBy")
+  prescriptionsCreated    Prescription[]           @relation("PrescriptionCreatedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -443,6 +464,7 @@ model AuditLog {
 /// Per-organization counter for human-readable numbers: key "MRN" for patients,
 /// "CLM" for claims (the first claim inserts 1001, so it is CLM-001001).
 /// "LAB" for lab orders (also from 1001, so the first is LAB-001001).
+/// "RX" for prescriptions (also from 1001, so the first is RX-001001).
 /// The next MRN is taken with INSERT ... ON CONFLICT DO UPDATE ... RETURNING
 /// in the same transaction as the patient insert. A rollback also rolls back
 /// the counter, so MRNs have no gaps or duplicates.
@@ -534,6 +556,7 @@ model Patient {
   appointments    Appointment[]
   superbills      Superbill[]
   labOrders       LabOrder[]
+  prescriptions   Prescription[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -673,11 +696,15 @@ model PatientMedication {
   updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
   deletedAt        DateTime?        @db.Timestamptz(6)
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
-  recordedBy   User         @relation("MedicationRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient       Patient        @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy    User           @relation("MedicationRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  /// Every prescription for this medication, renewals included.
+  prescriptions Prescription[]
 
   @@unique([organizationId, id])
+  /// Target for Prescription's link, so an Rx uses only its own patient's medications.
+  @@unique([organizationId, patientId, id])
   @@index([organizationId, patientId, status])
 }
 
@@ -757,18 +784,19 @@ model Encounter {
   /// Drafts only. A signed encounter cannot be soft-deleted.
   deletedAt DateTime? @db.Timestamptz(6)
 
-  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  patient      Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
-  location     ClinicLocation       @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
-  provider     User                 @relation("EncounterProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
-  signedBy     User?                @relation("EncounterSignedBy", fields: [organizationId, signedByUserId], references: [organizationId, id], onDelete: Restrict)
-  diagnoses    EncounterDiagnosis[]
-  procedures   EncounterProcedure[]
-  amendments   EncounterAmendment[]
-  appointment  Appointment?
+  organization  Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient       Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  location      ClinicLocation       @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  provider      User                 @relation("EncounterProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  signedBy      User?                @relation("EncounterSignedBy", fields: [organizationId, signedByUserId], references: [organizationId, id], onDelete: Restrict)
+  diagnoses     EncounterDiagnosis[]
+  procedures    EncounterProcedure[]
+  amendments    EncounterAmendment[]
+  appointment   Appointment?
   /// At most one live claim; voided and deleted ones stay as history.
-  superbills   Superbill[]
-  labOrders    LabOrder[]
+  superbills    Superbill[]
+  labOrders     LabOrder[]
+  prescriptions Prescription[]
 
   @@unique([organizationId, id])
   /// Target for Appointment's link, so a note and its appointment share a patient.
@@ -1253,4 +1281,110 @@ model LabResultItem {
   @@unique([organizationId, id])
   @@unique([organizationId, labOrderId, id])
   @@index([organizationId, labOrderId, labOrderTestId])
+}
+
+// ─────────────────────────────────────────────
+// 10. Prescriptions
+// ─────────────────────────────────────────────
+// CHECKs (formats, DEA refill limits, signing requirements) and the trigger
+// that checks allergies on signing and freezes a signed prescription live in
+// the migration SQL. Hard DELETE/TRUNCATE is blocked.
+
+/// One prescription for one drug. Always created as DRAFT, frozen once signed.
+model Prescription {
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organizationId String  @db.Uuid
+  /// e.g. "RX-001001", from OrganizationSequence key "RX". Never reused.
+  rxNumber       String  @db.VarChar(20)
+  /// Never changes after creation, even on a draft.
+  patientId      String  @db.Uuid
+  /// The visit where this was prescribed. Null between visits.
+  encounterId    String? @db.Uuid
+  /// Must hold rx.prescribe (checked by the app when signing).
+  prescriberId   String  @db.Uuid
+  locationId     String  @db.Uuid
+
+  // Medication & drug coding
+  /// e.g. "Lisinopril 10 mg Oral Tablet"
+  medicationName String          @db.VarChar(200)
+  genericName    String?         @db.VarChar(200)
+  /// RxNorm CUI, digits only.
+  rxNormCode     String?         @db.VarChar(20)
+  /// Digits only: 11 today, 12 once the FDA's new format starts in 2033.
+  ndcCode        String?         @db.VarChar(12)
+  /// e.g. "10 mg". Same length as PatientMedication.dosage.
+  strength       String          @db.VarChar(50)
+  /// e.g. "Tablet", "Capsule", "Solution", "Inhaler"
+  dosageForm     String          @db.VarChar(100)
+  route          MedicationRoute
+  /// No default, so the schedule is always a deliberate choice.
+  deaSchedule    DeaSchedule
+
+  // Dispensing & directions
+  /// e.g. "Take 1 tablet by mouth once daily"
+  sig               String  @db.VarChar(1000)
+  quantity          Decimal @db.Decimal(10, 3)
+  /// e.g. "Tablets", "mL", "Inhaler"
+  quantityUnit      String  @db.VarChar(50)
+  daysSupply        Int     @db.SmallInt
+  /// Refills after the first fill: none for Schedule II, up to 5 for
+  /// Schedules III to V, up to 99 otherwise.
+  refills           Int     @default(0) @db.SmallInt
+  /// DAW-1: brand medically necessary.
+  dispenseAsWritten Boolean @default(false)
+  pharmacyNotes     String? @db.VarChar(500)
+
+  // Pharmacy snapshot, copied from the patient's preferred pharmacy.
+  /// Optional on a draft, required to sign.
+  pharmacyName    String? @db.VarChar(200)
+  /// 7-digit NCPDP ID.
+  pharmacyNcpdpId String? @db.VarChar(7)
+  pharmacyPhone   String? @db.VarChar(20)
+  pharmacyAddress String? @db.VarChar(300)
+
+  // Lifecycle & safety
+  status                PrescriptionStatus @default(DRAFT)
+  /// Required to sign when an active allergy matches the drug.
+  allergyOverrideReason String?            @db.VarChar(500)
+  /// Null on a draft, set once signed, then never changed.
+  signedAt              DateTime?          @db.Timestamptz(6)
+  /// Always the prescriber.
+  signedByUserId        String?            @db.Uuid
+  pharmacyAcceptedAt    DateTime?          @db.Timestamptz(6)
+  /// Only when status = CANCELLED.
+  cancelledAt           DateTime?          @db.Timestamptz(6)
+  cancellationReason    String?            @db.VarChar(500)
+  /// Only when status = DISCONTINUED.
+  discontinuedAt        DateTime?          @db.Timestamptz(6)
+  discontinuationReason String?            @db.VarChar(500)
+  /// The Clinical Profile medication this Rx added or updated. Required once
+  /// signed. Renewals point at the same medication.
+  patientMedicationId   String?            @db.Uuid
+
+  /// Who entered the draft (can differ from the prescriber).
+  createdByUserId String    @db.Uuid
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  /// Drafts only. Once signed, use CANCELLED or DISCONTINUED.
+  deletedAt       DateTime? @db.Timestamptz(6)
+
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient           Patient            @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the visit must belong to the same patient.
+  encounter         Encounter?         @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  prescriber        User               @relation("PrescriptionPrescriber", fields: [organizationId, prescriberId], references: [organizationId, id], onDelete: Restrict)
+  location          ClinicLocation     @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  signedBy          User?              @relation("PrescriptionSignedBy", fields: [organizationId, signedByUserId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the medication must belong to the same patient.
+  patientMedication PatientMedication? @relation(fields: [organizationId, patientId, patientMedicationId], references: [organizationId, patientId, id], onDelete: Restrict)
+  createdBy         User               @relation("PrescriptionCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, rxNumber])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, patientMedicationId])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, prescriberId, status, createdAt(sort: Desc)])
+  @@index([organizationId, locationId, createdAt(sort: Desc)])
 }

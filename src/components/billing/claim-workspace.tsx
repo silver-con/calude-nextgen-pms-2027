@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState, useTransition } from "react";
 import {
   changeClaimStatusAction,
@@ -88,15 +89,36 @@ export function ClaimWorkspace({ initial, access, today }: { initial: ClaimDetai
           <h1 className="font-mono text-xl font-semibold">{claim.claimNumber}</h1>
           <ClaimStatusPill status={claim.status} />
         </div>
-        {access.canManage ? (
-          <ClaimActions
-            claim={claim}
-            disabled={pending || dirty}
-            onAction={(action, reason) => run(() => changeClaimStatusAction(claim.id, claim.updatedAt, action, reason))}
-          />
-        ) : (
-          <span className="rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">View only</span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {dirty ? (
+            <button
+              type="button"
+              disabled
+              title="Save the draft first, so the printout matches it."
+              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 opacity-50"
+            >
+              Print Superbill / Receipt
+            </button>
+          ) : (
+            // No prefetch: opening the receipt is an audited EXPORT.
+            <Link
+              href={`/billing/${claim.id}/print`}
+              prefetch={false}
+              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-50"
+            >
+              Print Superbill / Receipt
+            </Link>
+          )}
+          {access.canManage ? (
+            <ClaimActions
+              claim={claim}
+              disabled={pending || dirty}
+              onAction={(action, reason) => run(() => changeClaimStatusAction(claim.id, claim.updatedAt, action, reason))}
+            />
+          ) : (
+            <span className="rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">View only</span>
+          )}
+        </div>
       </header>
       {message && !isEditable && <Notice tone={message.tone}>{message.text}</Notice>}
 

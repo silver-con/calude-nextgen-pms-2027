@@ -1,1 +1,17 @@
 @import "tailwindcss";
+
+@page {
+  size: letter;
+  margin: 0.5in;
+}
+
+@media print {
+  tr {
+    break-inside: avoid;
+  }
+
+  /* The Next.js development indicator. */
+  nextjs-portal {
+    display: none;
+  }
+}

@@ -353,13 +353,19 @@ function toClaimDetail(row: ClaimRow): ClaimDetail {
   };
 }
 
+/** Records no audit entry: the caller must record the VIEW or EXPORT. Null when it is not in this organization. */
+export async function loadClaim(organizationId: string, id: string): Promise<ClaimDetail | null> {
+  if (!UUID_PATTERN.test(id)) return null;
+  const row = await loadClaimRow(prisma, organizationId, id);
+  return row && toClaimDetail(row);
+}
+
 /** Loads a claim for the page and records the HIPAA VIEW entry. Null when it is not in this organization. */
 export async function openClaim(session: Session, id: string): Promise<ClaimDetail | null> {
-  if (!UUID_PATTERN.test(id)) return null;
-  const row = await loadClaimRow(prisma, session.organizationId, id);
-  if (!row) return null;
-  await recordAuditLog({ action: "VIEW", resourceType: RESOURCE, resourceId: row.id }, { session });
-  return toClaimDetail(row);
+  const claim = await loadClaim(session.organizationId, id);
+  if (!claim) return null;
+  await recordAuditLog({ action: "VIEW", resourceType: RESOURCE, resourceId: claim.id }, { session });
+  return claim;
 }
 
 // ─── Saving ─────────────────────────────────────────────────

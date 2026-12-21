@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useTransition } from "react";
 import {
   loadNoteTasksAction,
@@ -99,6 +100,16 @@ export function EncounterWorkspace({ initial, initialTasks, context, ...props }:
           />
         ) : (
           <>
+            <div className="flex justify-end">
+              {/* No prefetch: opening the summary is an audited EXPORT. */}
+              <Link
+                href={`/patients/${props.patientId}/encounters/${encounter.id}/print`}
+                prefetch={false}
+                className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+              >
+                Print Visit Summary
+              </Link>
+            </div>
             <SignedNote encounter={encounter} timeZone={props.timeZone} />
             {tasks.tasks.length > 0 && (
               <NurseTasksPanel

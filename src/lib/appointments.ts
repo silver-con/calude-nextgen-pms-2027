@@ -28,6 +28,7 @@ import { recordAuditLog } from "./audit";
 import { ForbiddenError, getEffectivePermissions, type Session } from "./auth";
 import { audit, ClinicalInputError, diff, withPatientLock } from "./clinical";
 import { localDateTimeIn, zonedTimeToUtc } from "./clinical-input";
+import { type LocationAccess, canUseLocation, getLocationAccess } from "./location-access";
 import { checkHeader, createDraft, getNoteAccess } from "./encounters";
 import { formatAge, todayIn } from "./patient-format";
 import { getOrganizationTimezone, VIEW_PATIENTS } from "./patients";
@@ -106,9 +107,13 @@ async function loadDay(
   organizationId: string,
   query: ScheduleQuery,
   access: ScheduleAccess,
+  locationAccess: LocationAccess,
 ): Promise<ScheduleDay> {
   const { date, providerId, locationId } = query;
-  const allLocations = await listScheduleLocations(organizationId);
+  // "All" means all the locations this user may use.
+  const allLocations = (await listScheduleLocations(organizationId)).filter(({ id }) =>
+    canUseLocation(locationAccess, id),
+  );
   const locations = allLocations.filter(({ id }) => !locationId || id === locationId);
   const locationById = new Map(locations.map((location) => [location.id, location]));
 
@@ -133,7 +138,7 @@ async function loadDay(
       },
     }),
     prisma.providerScheduleRule.findMany({
-      where: { ...liveRules(organizationId), providerId: providerId || undefined },
+      where: liveRules(organizationId),
       orderBy: [{ startTimeLocal: "asc" }, { id: "asc" }],
       include: { provider: name },
     }),
@@ -185,7 +190,12 @@ async function loadDay(
   });
 
   const hours = rules
-    .filter((rule) => rule.dayOfWeek === dayOfWeek(date) && locationById.has(rule.locationId))
+    .filter(
+      (rule) =>
+        rule.dayOfWeek === dayOfWeek(date) &&
+        locationById.has(rule.locationId) &&
+        (!providerId || rule.providerId === providerId),
+    )
     .map((rule) => ({
       id: rule.id,
       providerId: rule.providerId,
@@ -194,19 +204,40 @@ async function loadDay(
       start: rule.startTimeLocal,
       end: rule.endTimeLocal,
     }));
-  return { date, appointments, hours };
+  // For the booking drawer, whatever the filters: every provider's week.
+  const names = new Map(allLocations.map(({ id, name }) => [id, name]));
+  const shifts = rules
+    .filter((rule) => names.has(rule.locationId))
+    .map((rule) => ({
+      providerId: rule.providerId,
+      locationId: rule.locationId,
+      location: names.get(rule.locationId)!,
+      dayOfWeek: rule.dayOfWeek,
+      start: rule.startTimeLocal,
+      end: rule.endTimeLocal,
+    }));
+  return { date, appointments, hours, shifts };
 }
 
 /** Loads a day for the page and records the HIPAA VIEW entry for it. */
-export async function openSchedule(session: Session, query: ScheduleQuery, access: ScheduleAccess) {
+export async function openSchedule(
+  session: Session,
+  query: ScheduleQuery,
+  access: ScheduleAccess,
+  locationAccess: LocationAccess,
+) {
   await recordAuditLog({ action: "VIEW", resourceType: "Schedule", resourceId: query.date }, { session });
-  return loadDay(session.organizationId, query, access);
+  return loadDay(session.organizationId, query, access, locationAccess);
 }
 
 /** The day on screen after a save. Not a new VIEW: the user already had it open. */
 export async function reloadDay(session: Session, query: ScheduleQuery, savedDate: string): Promise<SavedDay> {
-  const permissions = await getEffectivePermissions(session.userId, session.organizationId);
-  return { day: await loadDay(session.organizationId, query, getScheduleAccess(permissions)), savedDate };
+  const { userId, organizationId } = session;
+  const [permissions, locationAccess] = await Promise.all([
+    getEffectivePermissions(userId, organizationId),
+    getLocationAccess(userId, organizationId),
+  ]);
+  return { day: await loadDay(organizationId, query, getScheduleAccess(permissions), locationAccess), savedDate };
 }
 
 // ─── Booking checks ─────────────────────────────────────────
@@ -232,6 +263,7 @@ export async function checkSlot(
   excludeId: string | null,
 ): Promise<SlotWarnings> {
   const { organizationId } = session;
+  await requireLocation(prisma, session, slot.locationId);
   const { startTime, endTime, timeZone } = await resolveSlot(prisma, organizationId, slot);
   const [rules, provider, roomInUse] = await Promise.all([
     prisma.providerScheduleRule.findMany({ where: { ...liveRules(organizationId), providerId: slot.providerId } }),
@@ -276,7 +308,7 @@ const timeRange = ({ startTime, endTime }: { startTime: Date; endTime: Date }, t
   `from ${formatTime(startTime.toISOString(), timeZone)} to ${formatTime(endTime.toISOString(), timeZone)}`;
 
 /** Everything Prisma reports about an error, to look for a constraint name in. */
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   if (!(error instanceof Error)) return "";
   const { code, meta } = error as { code?: string; meta?: unknown };
   return [code, error.message, JSON.stringify(meta ?? null), errorText(error.cause)].join(" ");
@@ -332,8 +364,34 @@ async function requireManage(tx: Tx, session: Session) {
   for (const key of [VIEW_SCHEDULE, MANAGE_SCHEDULE]) if (!permissions.has(key)) throw new ForbiddenError(key);
 }
 
-/** Locks the appointment, so two people can't change it at once. */
-async function lockAppointment(tx: Tx, organizationId: string, id: string): Promise<Appointment> {
+/** Staff limited to certain locations can only book there. */
+async function requireLocation(db: DbClient, { userId, organizationId }: Session, locationId: string) {
+  if (!canUseLocation(await getLocationAccess(userId, organizationId, db), locationId)) {
+    throw new ClinicalInputError("You don't have access to this location.", "locationId");
+  }
+}
+
+/**
+ * Holds the location for the rest of the save, so an admin can't turn it off or
+ * change its time zone in between. `slot` was worked out before the lock.
+ */
+async function holdLocation(tx: Tx, organizationId: string, slot: SlotInput, startTime: Date) {
+  await tx.$queryRaw`
+    SELECT "id" FROM "ClinicLocation"
+    WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${slot.locationId}::uuid
+    FOR SHARE`;
+  const now = await resolveSlot(tx, organizationId, slot);
+  if (now.startTime.getTime() !== startTime.getTime()) {
+    throw new ClinicalInputError("This location's time zone was just changed. Please try again.");
+  }
+}
+
+/**
+ * Locks the appointment, so two people can't change it at once. Refuses one at
+ * a location this user can't use.
+ */
+async function lockAppointment(tx: Tx, session: Session, id: string): Promise<Appointment> {
+  const { userId, organizationId } = session;
   if (!UUID_PATTERN.test(id)) throw new ClinicalInputError(NOT_FOUND);
   await tx.$queryRaw`
     SELECT "id" FROM "Appointment"
@@ -341,6 +399,9 @@ async function lockAppointment(tx: Tx, organizationId: string, id: string): Prom
     FOR UPDATE`;
   const current = await tx.appointment.findFirst({ where: { organizationId, id, deletedAt: null } });
   if (!current) throw new ClinicalInputError(NOT_FOUND);
+  if (!canUseLocation(await getLocationAccess(userId, organizationId, tx), current.locationId)) {
+    throw new ClinicalInputError("This appointment is at a location you don't have access to.");
+  }
   return current;
 }
 
@@ -398,6 +459,8 @@ export async function bookAppointment(session: Session, input: BookingInput) {
     () =>
       prisma.$transaction(async (tx) => {
         await requireManage(tx, session);
+        await requireLocation(tx, session, input.locationId);
+        await holdLocation(tx, organizationId, input, startTime);
         await checkHeader(tx, organizationId, input);
         const patient = await tx.patient.findFirst({
           where: { organizationId, id: patientId, isActive: true, deletedAt: null },
@@ -438,7 +501,7 @@ export async function rescheduleAppointment(
     () =>
       prisma.$transaction(async (tx) => {
         await requireManage(tx, session);
-        const current = await lockAppointment(tx, organizationId, id);
+        const current = await lockAppointment(tx, session, id);
         patientId = current.patientId;
         checkCurrent(current, expectedUpdatedAt);
         if (editMode(current.status) !== "reschedule") {
@@ -447,6 +510,8 @@ export async function rescheduleAppointment(
         if (!DURATIONS.includes(input.durationMinutes) && input.durationMinutes !== current.durationMinutes) {
           throw new ClinicalInputError("Choose a duration from the list.", "durationMinutes");
         }
+        await requireLocation(tx, session, input.locationId);
+        await holdLocation(tx, organizationId, input, startTime);
         await checkHeader(tx, organizationId, input, current);
         await applyChange(tx, session, current, { ...fields, startTime, endTime });
         return { savedDate: input.date, notice: "Appointment updated." };
@@ -458,7 +523,7 @@ export async function rescheduleAppointment(
 export async function updateDetails(session: Session, id: string, expectedUpdatedAt: string, input: DetailsInput) {
   await prisma.$transaction(async (tx) => {
     await requireManage(tx, session);
-    const current = await lockAppointment(tx, session.organizationId, id);
+    const current = await lockAppointment(tx, session, id);
     checkCurrent(current, expectedUpdatedAt);
     if (editMode(current.status) === null) {
       throw new ClinicalInputError("This visit is closed. Undo its status first to change it.");
@@ -508,7 +573,7 @@ export async function changeStatus(
     () =>
       prisma.$transaction(async (tx) => {
         await requireManage(tx, session);
-        const current = await lockAppointment(tx, organizationId, id);
+        const current = await lockAppointment(tx, session, id);
         const { patientId, providerId, startTime, endTime } = current;
         overlap = { organizationId, id, patientId, providerId, startTime, endTime, timeZone };
         checkCurrent(current, expectedUpdatedAt);
@@ -537,7 +602,7 @@ export async function openOrStartNote(session: Session, id: string) {
   const encounterId = await withPatientLock(session, patientId, async (tx) => {
     const permissions = await getEffectivePermissions(session.userId, organizationId, tx);
     if (!permissions.has(VIEW_SCHEDULE)) throw new ForbiddenError(VIEW_SCHEDULE);
-    const current = await lockAppointment(tx, organizationId, id);
+    const current = await lockAppointment(tx, session, id);
     // A second click, or a colleague, may have started it already.
     if (current.encounterId) return current.encounterId;
     if (!canStartNote(current.status)) {

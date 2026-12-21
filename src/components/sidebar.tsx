@@ -27,6 +27,7 @@ const SECTIONS: { title: string; items: NavItem[] }[] = [
     title: "Admin",
     items: [
       { label: "Staff & Permissions", href: "/admin/staff", permission: "users.manage" },
+      { label: "Locations", href: "/admin/locations", permission: "users.manage" },
       { label: "Audit Logs", href: "/admin/audit-logs", permission: "audit.view" },
     ],
   },

@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import { EmptyState } from "@/src/components/clinical/ui";
 import { NoAccess } from "@/src/components/no-access";
 import { ScheduleWorkspace } from "@/src/components/schedule/schedule-workspace";
 import { parseScheduleQuery } from "@/src/lib/appointment-input";
 import { getScheduleAccess, listScheduleLocations, openSchedule, VIEW_SCHEDULE } from "@/src/lib/appointments";
+import { canUseLocation, getLocationAccess, resolveLocationFilter } from "@/src/lib/location-access";
 import { todayIn } from "@/src/lib/patient-format";
 import { getOrganizationTimezone, getPatientAccess, listProviders } from "@/src/lib/patients";
 
@@ -42,13 +44,23 @@ async function Schedule({ searchParams }: Pick<PageProps<"/schedule">, "searchPa
   const { organizationId } = session;
   const access = getScheduleAccess(permissions);
   const today = todayIn(await getOrganizationTimezone(organizationId));
-  const query = parseScheduleQuery({ date, providerId: provider, locationId: location }, today);
+  const locationAccess = await getLocationAccess(session.userId, organizationId);
+  if (!locationAccess.all && locationAccess.ids.length === 0) {
+    return (
+      <>
+        <h1 className="mb-4 text-xl font-semibold">Schedule</h1>
+        <EmptyState>You aren&apos;t assigned to any location yet. Ask a clinic admin to add one.</EmptyState>
+      </>
+    );
+  }
+  const asked = parseScheduleQuery({ date, providerId: provider, locationId: location }, today);
+  const query = { ...asked, locationId: resolveLocationFilter(locationAccess, asked.locationId, location === "all") };
   const [providers, locations] = await Promise.all([
     listProviders(organizationId, query.providerId || null),
     listScheduleLocations(organizationId),
   ]);
   // Records the HIPAA VIEW entry for this day.
-  const day = await openSchedule(session, query, access);
+  const day = await openSchedule(session, query, access, locationAccess);
 
   return (
     // Every load starts fresh; Next.js otherwise keeps the old day in the browser.
@@ -60,7 +72,10 @@ async function Schedule({ searchParams }: Pick<PageProps<"/schedule">, "searchPa
       access={access}
       currentUserId={session.userId}
       providers={providers}
-      locations={locations.filter(({ id, isOpen }) => isOpen || id === query.locationId)}
+      locations={locations.filter(
+        ({ id, isOpen }) => canUseLocation(locationAccess, id) && (isOpen || id === query.locationId),
+      )}
+      limitedTo={locationAccess.all ? null : { defaultLocationId: locationAccess.defaultId ?? "" }}
     />
   );
 }

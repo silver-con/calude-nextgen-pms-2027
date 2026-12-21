@@ -33,6 +33,7 @@ export function ScheduleWorkspace({
   currentUserId,
   providers,
   locations,
+  limitedTo,
 }: {
   initial: ScheduleDay;
   query: ScheduleQuery;
@@ -41,6 +42,8 @@ export function ScheduleWorkspace({
   currentUserId: string;
   providers: Option[];
   locations: Option[];
+  /** Set for staff limited to certain locations; `locations` then holds only theirs. */
+  limitedTo: { defaultLocationId: string } | null;
 }) {
   const router = useRouter();
   const [day, setDay] = useState(initial);
@@ -94,7 +97,7 @@ export function ScheduleWorkspace({
   const suggested = working.includes(currentUserId) ? [currentUserId] : working.length === 1 ? working : [];
   const newValues: DrawerValues = {
     providerId: pick(providers, [query.providerId, ...suggested]),
-    locationId: pick(openLocations, [query.locationId]),
+    locationId: pick(openLocations, [query.locationId, limitedTo?.defaultLocationId ?? ""]),
     date: query.date,
     time: "",
     durationMinutes: "20",
@@ -117,7 +120,7 @@ export function ScheduleWorkspace({
           </button>
         )}
       </div>
-      <ScheduleControls query={query} today={today} providers={providers} locations={openLocations} />
+      <ScheduleControls query={query} today={today} providers={providers} locations={openLocations} limited={limitedTo !== null} />
 
       {!access.canManage && (
         <p className="mb-4 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
@@ -198,6 +201,7 @@ export function ScheduleWorkspace({
           query={query}
           providers={providers}
           locations={openLocations}
+          shifts={day.shifts}
           onSaved={saved}
           onClose={() => setOpen(null)}
         />

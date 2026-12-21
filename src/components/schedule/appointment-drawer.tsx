@@ -10,12 +10,14 @@ import {
   type PatientChoice,
   type SavedDay,
   type ScheduleQuery,
+  type WeeklyShift,
 } from "@/src/lib/appointment-format";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
 import { type Option, VISIT_TYPE_LABELS } from "@/src/lib/encounter-format";
 import { Notice } from "../clinical/ui";
 import { INPUT_CLASS } from "../form-fields";
 import { PatientPicker } from "./patient-picker";
+import { ProviderHours } from "./provider-hours";
 
 const FIELDS = [
   "providerId",
@@ -47,6 +49,7 @@ export function AppointmentDrawer({
   query,
   providers,
   locations,
+  shifts,
   onSaved,
   onClose,
 }: {
@@ -55,6 +58,7 @@ export function AppointmentDrawer({
   query: ScheduleQuery;
   providers: Option[];
   locations: Option[];
+  shifts: WeeklyShift[];
   onSaved: (data: SavedDay, notice?: string) => void;
   onClose: () => void;
 }) {
@@ -115,6 +119,8 @@ export function AppointmentDrawer({
     value: values[name],
     onChange: (value: string) => setValues((old) => ({ ...old, [name]: value })),
   });
+  const providerOptions = withCurrent(providers, appointment?.provider);
+  const locationOptions = withCurrent(locations, appointment?.location);
   const durations = [...new Set([...DURATIONS, Number(defaults.durationMinutes)])].sort((a, b) => a - b);
   const title = !appointment ? "Book appointment" : mode === "reschedule" ? "Reschedule appointment" : "Edit visit";
 
@@ -157,13 +163,13 @@ export function AppointmentDrawer({
                 <SelectField
                   label="Provider"
                   placeholder="Choose…"
-                  options={withCurrent(providers, appointment?.provider).map(({ id, name }) => [id, name])}
+                  options={providerOptions.map(({ id, name }) => [id, name])}
                   {...field("providerId")}
                 />
                 <SelectField
                   label="Location"
                   placeholder="Choose…"
-                  options={withCurrent(locations, appointment?.location).map(({ id, name }) => [id, name])}
+                  options={locationOptions.map(({ id, name }) => [id, name])}
                   {...field("locationId")}
                 />
               </div>
@@ -176,6 +182,12 @@ export function AppointmentDrawer({
                   {...field("durationMinutes")}
                 />
               </div>
+              <ProviderHours
+                shifts={shifts}
+                provider={providerOptions.find(({ id }) => id === values.providerId)}
+                location={locationOptions.find(({ id }) => id === values.locationId)}
+                date={values.date}
+              />
               <SelectField
                 label="Visit type"
                 placeholder="Choose…"

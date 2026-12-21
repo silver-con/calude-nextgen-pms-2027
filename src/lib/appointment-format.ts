@@ -110,7 +110,18 @@ export type AppointmentItem = {
 
 export type HoursItem = { id: string; providerId: string; provider: string; location: string; start: string; end: string };
 
-export type ScheduleDay = { date: string; appointments: AppointmentItem[]; hours: HoursItem[] };
+/** One weekly shift. `dayOfWeek` is 0 for Sunday; times are the location's wall clock. */
+export type WeeklyShift = {
+  providerId: string;
+  locationId: string;
+  location: string;
+  dayOfWeek: number;
+  start: string;
+  end: string;
+};
+
+/** `shifts` is every provider's week at the locations this user may use. */
+export type ScheduleDay = { date: string; appointments: AppointmentItem[]; hours: HoursItem[]; shifts: WeeklyShift[] };
 
 /** Fresh data after a save. `savedDate` is the day the saved appointment is on. */
 export type SavedDay = { day: ScheduleDay; savedDate: string };
@@ -152,7 +163,9 @@ export function scheduleHref({ date, providerId, locationId }: Partial<ScheduleQ
   const query = new URLSearchParams();
   if (date) query.set("date", date);
   if (providerId) query.set("provider", providerId);
-  if (locationId) query.set("location", locationId);
+  // "all" is spelled out, because staff limited to certain locations otherwise
+  // open on their default one.
+  if (locationId !== undefined) query.set("location", locationId || "all");
   const text = query.toString();
   return text ? `/schedule?${text}` : "/schedule";
 }

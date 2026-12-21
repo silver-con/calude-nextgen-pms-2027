@@ -16,11 +16,14 @@ export function ScheduleControls({
   today,
   providers,
   locations,
+  limited,
 }: {
   query: ScheduleQuery;
   today: string;
   providers: Option[];
   locations: Option[];
+  /** Whether this user may use only some locations. */
+  limited: boolean;
 }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -67,7 +70,7 @@ export function ScheduleControls({
       />
       <Filter
         label="Location"
-        all="All locations"
+        all={!limited ? "All locations" : locations.length > 1 ? "All my locations" : null}
         value={query.locationId}
         options={locations}
         onChange={(locationId) => show({ locationId })}
@@ -92,7 +95,8 @@ function Filter({
   onChange,
 }: {
   label: string;
-  all: string;
+  /** Null leaves out the "all" choice. */
+  all: string | null;
   value: string;
   options: Option[];
   onChange: (id: string) => void;
@@ -101,7 +105,7 @@ function Filter({
     <label className="text-xs font-medium text-slate-600">
       {label}
       <select defaultValue={value} onChange={(event) => onChange(event.target.value)} className={INPUT_CLASS}>
-        <option value="">{all}</option>
+        {(all !== null || value === "") && <option value="">{all ?? "All my locations"}</option>}
         {options.map(({ id, name }) => (
           <option key={id} value={id}>
             {name}

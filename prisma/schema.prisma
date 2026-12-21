@@ -126,6 +126,17 @@ enum EncounterStatus {
   AMENDED
 }
 
+enum AppointmentStatus {
+  SCHEDULED
+  CONFIRMED
+  CHECKED_IN
+  IN_ROOM
+  WITH_PROVIDER
+  COMPLETED
+  NO_SHOW
+  CANCELLED
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -145,24 +156,26 @@ model Organization {
   updatedAt DateTime  @updatedAt @db.Timestamptz(6)
   deletedAt DateTime? @db.Timestamptz(6)
 
-  locations           ClinicLocation[]
-  users               User[]
-  roles               Role[]
-  permissions         Permission[]
-  rolePermissions     RolePermission[]
-  permissionOverrides UserPermissionOverride[]
-  auditLogs           AuditLog[]
-  sequences           OrganizationSequence[]
-  patients            Patient[]
-  patientInsurances   PatientInsurance[]
-  patientAllergies    PatientAllergy[]
-  patientProblems     PatientProblem[]
-  patientMedications  PatientMedication[]
-  patientVitals       PatientVital[]
-  encounters          Encounter[]
-  encounterDiagnoses  EncounterDiagnosis[]
-  encounterProcedures EncounterProcedure[]
-  encounterAmendments EncounterAmendment[]
+  locations             ClinicLocation[]
+  users                 User[]
+  roles                 Role[]
+  permissions           Permission[]
+  rolePermissions       RolePermission[]
+  permissionOverrides   UserPermissionOverride[]
+  auditLogs             AuditLog[]
+  sequences             OrganizationSequence[]
+  patients              Patient[]
+  patientInsurances     PatientInsurance[]
+  patientAllergies      PatientAllergy[]
+  patientProblems       PatientProblem[]
+  patientMedications    PatientMedication[]
+  patientVitals         PatientVital[]
+  encounters            Encounter[]
+  encounterDiagnoses    EncounterDiagnosis[]
+  encounterProcedures   EncounterProcedure[]
+  encounterAmendments   EncounterAmendment[]
+  appointments          Appointment[]
+  providerScheduleRules ProviderScheduleRule[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -187,8 +200,10 @@ model ClinicLocation {
   updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
   deletedAt      DateTime?    @db.Timestamptz(6)
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  encounters   Encounter[]
+  organization  Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  encounters    Encounter[]
+  appointments  Appointment[]
+  scheduleRules ProviderScheduleRule[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -220,18 +235,21 @@ model User {
   /// Composite FK: a user's role must belong to the same organization.
   role         Role         @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict)
 
-  permissionOverrides UserPermissionOverride[] @relation("OverrideTarget")
-  overridesChanged    UserPermissionOverride[] @relation("OverrideChangedBy")
-  auditLogs           AuditLog[]
-  primaryPatients     Patient[]                @relation("PatientPrimaryProvider")
-  nkdaPatients        Patient[]                @relation("PatientNkdaRecordedBy")
-  allergiesRecorded   PatientAllergy[]         @relation("AllergyRecordedBy")
-  problemsRecorded    PatientProblem[]         @relation("ProblemRecordedBy")
-  medicationsRecorded PatientMedication[]      @relation("MedicationRecordedBy")
-  vitalsRecorded      PatientVital[]           @relation("VitalRecordedBy")
-  encountersProvided  Encounter[]              @relation("EncounterProvider")
-  encountersSigned    Encounter[]              @relation("EncounterSignedBy")
-  encounterAmendments EncounterAmendment[]     @relation("EncounterAmendedBy")
+  permissionOverrides  UserPermissionOverride[] @relation("OverrideTarget")
+  overridesChanged     UserPermissionOverride[] @relation("OverrideChangedBy")
+  auditLogs            AuditLog[]
+  primaryPatients      Patient[]                @relation("PatientPrimaryProvider")
+  nkdaPatients         Patient[]                @relation("PatientNkdaRecordedBy")
+  allergiesRecorded    PatientAllergy[]         @relation("AllergyRecordedBy")
+  problemsRecorded     PatientProblem[]         @relation("ProblemRecordedBy")
+  medicationsRecorded  PatientMedication[]      @relation("MedicationRecordedBy")
+  vitalsRecorded       PatientVital[]           @relation("VitalRecordedBy")
+  encountersProvided   Encounter[]              @relation("EncounterProvider")
+  encountersSigned     Encounter[]              @relation("EncounterSignedBy")
+  encounterAmendments  EncounterAmendment[]     @relation("EncounterAmendedBy")
+  appointmentsProvided Appointment[]            @relation("AppointmentProvider")
+  appointmentsCreated  Appointment[]            @relation("AppointmentCreatedBy")
+  scheduleRules        ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -442,6 +460,7 @@ model Patient {
   medications     PatientMedication[]
   vitals          PatientVital[]
   encounters      Encounter[]
+  appointments    Appointment[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -669,8 +688,11 @@ model Encounter {
   diagnoses    EncounterDiagnosis[]
   procedures   EncounterProcedure[]
   amendments   EncounterAmendment[]
+  appointment  Appointment?
 
   @@unique([organizationId, id])
+  /// Target for Appointment's link, so a note and its appointment share a patient.
+  @@unique([organizationId, patientId, id])
   @@index([organizationId, patientId, encounterDate(sort: Desc)])
   @@index([organizationId, providerId, status, encounterDate(sort: Desc)])
   @@index([organizationId, locationId, encounterDate(sort: Desc)])
@@ -743,4 +765,83 @@ model EncounterAmendment {
 
   @@unique([organizationId, id])
   @@index([organizationId, encounterId, createdAt])
+}
+
+// ─────────────────────────────────────────────
+// 7. Appointment scheduling & front-desk check-in
+// ─────────────────────────────────────────────
+// Both tables are soft-delete only. CHECKs, the exclusion constraints that
+// block double-booking and overlapping weekly rules, and the triggers live in
+// the migration SQL.
+
+/// One booked visit on the clinic calendar, from booking to check-out.
+/// A cancelled visit keeps its row (status = CANCELLED). deletedAt means
+/// entered in error. Hard DELETE/TRUNCATE is blocked by triggers.
+model Appointment {
+  id              String    @id @default(uuid(7)) @db.Uuid
+  organizationId  String    @db.Uuid
+  patientId       String    @db.Uuid
+  locationId      String    @db.Uuid
+  providerId      String    @db.Uuid
+  startTime       DateTime  @db.Timestamptz(6)
+  /// Always startTime + durationMinutes (CHECK in migration SQL).
+  endTime         DateTime  @db.Timestamptz(6)
+  durationMinutes Int       @db.SmallInt
+  visitType       VisitType
+  reasonForVisit  String    @db.VarChar(500)
+  /// e.g. "Exam 1", "Telehealth".
+  roomNumber      String?   @db.VarChar(50)
+
+  status             AppointmentStatus @default(SCHEDULED)
+  /// Set at check-in; required from CHECKED_IN through COMPLETED.
+  checkedInAt        DateTime?         @db.Timestamptz(6)
+  /// Only when status = CANCELLED.
+  cancellationReason String?           @db.VarChar(500)
+  /// The visit's SOAP note. Only after check-in, one appointment per note.
+  encounterId        String?           @unique @db.Uuid
+
+  createdByUserId String    @db.Uuid
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt       DateTime? @db.Timestamptz(6)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient        @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  provider     User           @relation("AppointmentProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  createdBy    User           @relation("AppointmentCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the note must belong to the same patient.
+  encounter    Encounter?     @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, patientId, encounterId])
+  @@index([organizationId, locationId, startTime])
+  @@index([organizationId, providerId, startTime])
+  @@index([organizationId, patientId, startTime(sort: Desc)])
+}
+
+/// Weekly availability template. Use two rows for a day with a lunch break.
+model ProviderScheduleRule {
+  id                  String    @id @default(uuid(7)) @db.Uuid
+  organizationId      String    @db.Uuid
+  providerId          String    @db.Uuid
+  locationId          String    @db.Uuid
+  /// 0 = Sunday ... 6 = Saturday.
+  dayOfWeek           Int       @db.SmallInt
+  /// 24-hour "HH:MM" in the location's time zone (else the organization's).
+  startTimeLocal      String    @db.VarChar(5)
+  endTimeLocal        String    @db.VarChar(5)
+  slotDurationMinutes Int       @default(20) @db.SmallInt
+  isActive            Boolean   @default(true)
+  createdAt           DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt           DateTime? @db.Timestamptz(6)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  provider     User           @relation("ScheduleRuleProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, providerId, dayOfWeek])
+  @@index([organizationId, locationId, dayOfWeek])
 }

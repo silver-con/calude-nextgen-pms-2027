@@ -8,6 +8,7 @@ import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import type { Prisma } from "../app/generated/prisma/client";
+import { localDateTimeIn, zonedTimeToUtc } from "../src/lib/clinical-input";
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -701,6 +702,79 @@ const ENCOUNTERS: Record<string, SeedEncounter[]> = {
   ],
 };
 
+// Dr. Patel's weekly hours at the main clinic: Monday (1) to Friday (5).
+const CLINIC_HOURS = {
+  days: [1, 2, 3, 4, 5],
+  startTimeLocal: "08:30",
+  endTimeLocal: "17:00",
+  slotDurationMinutes: 20,
+};
+
+// Sample appointments with Dr. Patel, keyed by "First Last". Days and times are
+// in the clinic's time zone, counted from the day the seed first runs. Linda
+// Nguyen was registered in the app, not by this file, so she is skipped in a
+// database that does not have her.
+type SeedAppointment = Pick<
+  Prisma.AppointmentUncheckedCreateInput,
+  "durationMinutes" | "visitType" | "reasonForVisit" | "roomNumber" | "status"
+> & {
+  /** 0 = today, 1 = tomorrow. */
+  dayOffset: number;
+  time: string;
+  checkedInTime?: string;
+  /** Links the patient's signed sample encounter. */
+  linkSignedEncounter?: boolean;
+};
+
+const APPOINTMENTS: Record<string, SeedAppointment> = {
+  "Robert Thompson": {
+    dayOffset: 0,
+    time: "09:30",
+    checkedInTime: "09:18",
+    durationMinutes: 40,
+    visitType: "FOLLOW_UP",
+    reasonForVisit: "Follow-up of blood pressure and diabetes; right knee pain",
+    roomNumber: "Exam 1",
+    status: "COMPLETED",
+    linkSignedEncounter: true,
+  },
+  "Sofia Ramirez": {
+    dayOffset: 0,
+    time: "10:30",
+    checkedInTime: "10:21",
+    durationMinutes: 20,
+    visitType: "FOLLOW_UP",
+    reasonForVisit: "Follow-up of recurrent headaches",
+    roomNumber: "Exam 2",
+    status: "CHECKED_IN",
+  },
+  "Ethan Brooks": {
+    dayOffset: 1,
+    time: "09:10",
+    durationMinutes: 20,
+    visitType: "FOLLOW_UP",
+    reasonForVisit: "ADHD medication follow-up",
+    status: "CONFIRMED",
+  },
+  "Linda Nguyen": {
+    dayOffset: 1,
+    time: "13:30",
+    durationMinutes: 20,
+    visitType: "ESTABLISHED_PATIENT",
+    reasonForVisit: "Blood pressure check and medication review",
+    status: "SCHEDULED",
+  },
+};
+
+/** A wall-clock time at the clinic, `dayOffset` days from today, as UTC. */
+function clinicTime(dayOffset: number, time: string, timeZone: string): Date {
+  const day = new Date(`${localDateTimeIn(timeZone).slice(0, 10)}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() + dayOffset);
+  const result = zonedTimeToUtc(`${day.toISOString().slice(0, 10)}T${time}`, timeZone);
+  if (!result) throw new Error(`Seed data has an invalid time "${time}".`);
+  return result;
+}
+
 function getLocalDatabaseUrl(): string {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set.");
@@ -719,7 +793,7 @@ function getOrThrow<T>(map: Map<string, T>, key: string): T {
 async function seed(prisma: PrismaClient) {
   return prisma.$transaction(
     async (tx) => {
-      const { id: organizationId } = await tx.organization.upsert({
+      const { id: organizationId, timezone } = await tx.organization.upsert({
         where: { npi: ORGANIZATION.npi },
         create: ORGANIZATION,
         update: {},
@@ -1018,6 +1092,84 @@ async function seed(prisma: PrismaClient) {
         }
       }
 
+      // Weekly hours, added only while the provider has no rules at all, so
+      // hours changed later in the app are left alone.
+      const auditScheduling = (resourceType: string, resourceId: string, role: string, after: Prisma.InputJsonObject) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: getOrThrow(userIds, role),
+            actorRole: role,
+            action: "CREATE",
+            resourceType,
+            resourceId,
+            userAgent: "prisma-seed",
+            changes: { before: null, after },
+          },
+        });
+
+      if ((await tx.providerScheduleRule.count({ where: { organizationId, providerId } })) === 0) {
+        const { days, ...hours } = CLINIC_HOURS;
+        for (const dayOfWeek of days) {
+          const row = await tx.providerScheduleRule.create({
+            data: { ...hours, dayOfWeek, organizationId, providerId, locationId },
+          });
+          await auditScheduling("ProviderScheduleRule", row.id, "Clinic Admin", { providerId, locationId, dayOfWeek, ...hours });
+        }
+      }
+
+      // Sample appointments, booked by the Receptionist and added only while
+      // the patient has none, so a run on a later day adds nothing.
+      const receptionistId = getOrThrow(userIds, "Receptionist");
+      for (const [fullName, sample] of Object.entries(APPOINTMENTS)) {
+        const { dayOffset, time, checkedInTime, linkSignedEncounter, ...details } = sample;
+        const [firstName, lastName] = fullName.split(" ");
+        const patient = await tx.patient.findFirst({
+          where: { organizationId, firstName, lastName, deletedAt: null },
+          orderBy: { mrn: "asc" },
+          select: { id: true },
+        });
+        if (!patient) {
+          console.log(`Skipped the sample appointment for ${fullName}: no such patient.`);
+          continue;
+        }
+        const scope = { organizationId, patientId: patient.id };
+        if ((await tx.appointment.count({ where: scope })) > 0) continue;
+
+        const encounter = linkSignedEncounter
+          ? await tx.encounter.findFirstOrThrow({
+              where: { ...scope, status: { in: ["SIGNED", "AMENDED"] } },
+              orderBy: { encounterDate: "asc" },
+              select: { id: true },
+            })
+          : null;
+        const startTime = clinicTime(dayOffset, time, timezone);
+        const row = await tx.appointment.create({
+          data: {
+            ...details,
+            ...scope,
+            locationId,
+            providerId,
+            startTime,
+            endTime: new Date(startTime.getTime() + details.durationMinutes * 60_000),
+            checkedInAt: checkedInTime ? clinicTime(dayOffset, checkedInTime, timezone) : null,
+            encounterId: encounter?.id ?? null,
+            createdByUserId: receptionistId,
+          },
+        });
+        await auditScheduling("Appointment", row.id, "Receptionist", {
+          patientId: patient.id,
+          providerId,
+          locationId,
+          startTime: row.startTime.toISOString(),
+          endTime: row.endTime.toISOString(),
+          visitType: row.visitType,
+          status: row.status,
+          checkedInAt: row.checkedInAt?.toISOString() ?? null,
+          encounterId: row.encounterId,
+        });
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -1037,6 +1189,8 @@ async function seed(prisma: PrismaClient) {
         encounters: await tx.encounter.count({ where }),
         encounterDiagnoses: await tx.encounterDiagnosis.count({ where }),
         encounterProcedures: await tx.encounterProcedure.count({ where }),
+        providerScheduleRules: await tx.providerScheduleRule.count({ where }),
+        appointments: await tx.appointment.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

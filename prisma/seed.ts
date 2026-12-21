@@ -1,8 +1,9 @@
 // Demo data for local development. Run with: npx prisma db seed
 //
 // Safe to run repeatedly: missing rows are created and nothing is deleted.
-// Existing rows are left as they are, except permission labels, which are kept
-// in sync with this file. Everything runs in one transaction, so a failed run
+// Existing rows are left as they are, with two exceptions: permission labels are
+// kept in sync with this file, and Dr. Patel's original single-location hours,
+// if never changed, are retired in favor of the two-location ones. Everything runs in one transaction, so a failed run
 // leaves nothing behind. All people and identifiers are fictional.
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
@@ -32,6 +33,21 @@ const LOCATION = {
   postalCode: "75070",
   phone: "(972) 555-0100",
 } as const;
+
+const TELEHEALTH_LOCATION = {
+  name: "North Plano Telehealth",
+  type: "TELEHEALTH",
+  city: "Plano",
+  state: "TX",
+  phone: "(972) 555-0110",
+} as const;
+
+// Operating hours for both locations: open Monday (1) to Friday (5).
+const LOCATION_HOURS = Array.from({ length: 7 }, (_, dayOfWeek) =>
+  dayOfWeek >= 1 && dayOfWeek <= 5
+    ? { dayOfWeek, isClosed: false, openTimeLocal: "08:00", closeTimeLocal: "18:00" }
+    : { dayOfWeek, isClosed: true, openTimeLocal: null, closeTimeLocal: null },
+);
 
 const PERMISSIONS = [
   { key: "patient.view", category: "Patients", description: "View patient demographics and charts" },
@@ -89,6 +105,10 @@ const ROLES: {
     user: { firstName: "David", lastName: "Nguyen", email: "david.nguyen@democlinic.local" },
   },
 ];
+
+// A second user with the Provider role. ROLES has one user per role, and the
+// sample clinical data belongs to that one.
+const SECOND_PROVIDER = { firstName: "Sarah", lastName: "Chen", email: "sarah.chen@democlinic.local" };
 
 // Test patients. Names, member IDs, phone numbers (555-01xx) and NCPDP IDs are
 // fictional. Payer names and EDI payer IDs are real so claims work can use
@@ -705,13 +725,23 @@ const ENCOUNTERS: Record<string, SeedEncounter[]> = {
   ],
 };
 
-// Dr. Patel's weekly hours at the main clinic: Monday (1) to Friday (5).
-const CLINIC_HOURS = {
-  days: [1, 2, 3, 4, 5],
-  startTimeLocal: "08:30",
-  endTimeLocal: "17:00",
-  slotDurationMinutes: 20,
-};
+// Weekly provider hours. No provider's times overlap on a day, even across
+// locations (database constraint "ProviderScheduleRule_no_overlap").
+type SeedHours = { location: string; days: number[]; startTimeLocal: string; endTimeLocal: string };
+const SLOT_MINUTES = 20;
+
+const PATEL_HOURS: SeedHours[] = [
+  { location: LOCATION.name, days: [1, 3, 5], startTimeLocal: "08:30", endTimeLocal: "12:30" },
+  { location: TELEHEALTH_LOCATION.name, days: [1, 3, 5], startTimeLocal: "13:30", endTimeLocal: "17:00" },
+];
+const CHEN_HOURS: SeedHours[] = [
+  { location: LOCATION.name, days: [2, 4], startTimeLocal: "08:30", endTimeLocal: "17:00" },
+  { location: TELEHEALTH_LOCATION.name, days: [1, 3, 5], startTimeLocal: "08:30", endTimeLocal: "12:30" },
+];
+// What this file gave Dr. Patel before there was a second location.
+const PATEL_ORIGINAL_HOURS: SeedHours[] = [
+  { location: LOCATION.name, days: [1, 2, 3, 4, 5], startTimeLocal: "08:30", endTimeLocal: "17:00" },
+];
 
 // Sample appointments with Dr. Patel, keyed by "First Last". Days and times are
 // in the clinic's time zone, counted from the day the seed first runs. Linda
@@ -1113,6 +1143,15 @@ async function seed(prisma: PrismaClient) {
         create: { ...LOCATION, organizationId },
         update: {},
       });
+      const { id: telehealthId } = await tx.clinicLocation.upsert({
+        where: { organizationId_name: { organizationId, name: TELEHEALTH_LOCATION.name } },
+        create: { ...TELEHEALTH_LOCATION, organizationId },
+        update: {},
+      });
+      const locationIds = new Map<string, string>([
+        [LOCATION.name, locationId],
+        [TELEHEALTH_LOCATION.name, telehealthId],
+      ]);
 
       const permissionIds = new Map<string, string>();
       for (const permission of PERMISSIONS) {
@@ -1148,6 +1187,21 @@ async function seed(prisma: PrismaClient) {
         });
         userIds.set(name, userId);
       }
+
+      const { id: secondProviderId } = await tx.user.upsert({
+        where: { email: SECOND_PROVIDER.email, organizationId },
+        create: {
+          ...SECOND_PROVIDER,
+          organizationId,
+          roleId: (
+            await tx.role.findUniqueOrThrow({
+              where: { organizationId_name: { organizationId, name: "Provider" } },
+              select: { id: true },
+            })
+          ).id,
+        },
+        update: {},
+      });
 
       // Sample override: the Receptionist can also view billing. The audit row
       // is written only when the override is created, because AuditLog is
@@ -1192,6 +1246,42 @@ async function seed(prisma: PrismaClient) {
                 effect: override.effect,
                 reason: override.reason,
               },
+            },
+          },
+        });
+      }
+
+      // The Receptionist works at both locations by explicit assignment. Added
+      // only while they have no assignments at all, so access changed later is
+      // left alone. Everyone else keeps allLocationsAccess, the default.
+      if ((await tx.userLocationAccess.count({ where: { organizationId, userId } })) === 0) {
+        const assignments = [
+          { locationId, isDefault: true },
+          { locationId: telehealthId, isDefault: false },
+        ];
+        const before = await tx.user.findUniqueOrThrow({
+          where: { organizationId_id: { organizationId, id: userId } },
+          select: { allLocationsAccess: true },
+        });
+        await tx.user.update({
+          where: { organizationId_id: { organizationId, id: userId } },
+          data: { allLocationsAccess: false },
+        });
+        await tx.userLocationAccess.createMany({
+          data: assignments.map((assignment) => ({ ...assignment, organizationId, userId })),
+        });
+        await tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: adminId,
+            actorRole: "Clinic Admin",
+            action: "PERMISSION_CHANGE",
+            resourceType: "UserLocationAccess",
+            resourceId: userId,
+            userAgent: "prisma-seed",
+            changes: {
+              before: { userId, allLocationsAccess: before.allLocationsAccess, locations: [] },
+              after: { userId, allLocationsAccess: false, locations: assignments },
             },
           },
         });
@@ -1401,29 +1491,88 @@ async function seed(prisma: PrismaClient) {
         }
       }
 
-      // Weekly hours, added only while the provider has no rules at all, so
-      // hours changed later in the app are left alone.
-      const auditScheduling = (resourceType: string, resourceId: string, role: string, after: Prisma.InputJsonObject) =>
+      const auditScheduling = (
+        resourceType: string,
+        resourceId: string,
+        role: string,
+        after: Prisma.InputJsonObject,
+        before: Prisma.InputJsonObject | null = null,
+      ) =>
         tx.auditLog.create({
           data: {
             organizationId,
             actorUserId: getOrThrow(userIds, role),
             actorRole: role,
-            action: "CREATE",
+            action: before ? "UPDATE" : "CREATE",
             resourceType,
             resourceId,
             userAgent: "prisma-seed",
-            changes: { before: null, after },
+            changes: { before, after },
           },
         });
 
-      if ((await tx.providerScheduleRule.count({ where: { organizationId, providerId } })) === 0) {
-        const { days, ...hours } = CLINIC_HOURS;
-        for (const dayOfWeek of days) {
-          const row = await tx.providerScheduleRule.create({
-            data: { ...hours, dayOfWeek, organizationId, providerId, locationId },
+      // Operating hours, added only while a location has none at all, so hours
+      // changed later are left alone.
+      for (const hoursLocationId of locationIds.values()) {
+        if ((await tx.clinicLocationHours.count({ where: { organizationId, locationId: hoursLocationId } })) > 0) continue;
+        for (const day of LOCATION_HOURS) {
+          const row = await tx.clinicLocationHours.create({
+            data: { ...day, organizationId, locationId: hoursLocationId },
           });
-          await auditScheduling("ProviderScheduleRule", row.id, "Clinic Admin", { providerId, locationId, dayOfWeek, ...hours });
+          await auditScheduling("ClinicLocationHours", row.id, "Clinic Admin", { locationId: hoursLocationId, ...day });
+        }
+      }
+
+      // Weekly provider hours, added only while the provider has no rules at
+      // all, so hours changed later in the app are left alone.
+      const expandHours = (hours: SeedHours[]) =>
+        hours.flatMap(({ location, days, startTimeLocal, endTimeLocal }) =>
+          days.map((dayOfWeek) => ({
+            locationId: getOrThrow(locationIds, location),
+            dayOfWeek,
+            startTimeLocal,
+            endTimeLocal,
+            slotDurationMinutes: SLOT_MINUTES,
+          })),
+        );
+
+      // A database seeded before the second location: if Dr. Patel's rules are
+      // still exactly the original ones, retire them so the new ones apply.
+      const patelRules = await tx.providerScheduleRule.findMany({ where: { organizationId, providerId } });
+      const ruleKey = (rule: ReturnType<typeof expandHours>[number]) =>
+        [rule.locationId, rule.dayOfWeek, rule.startTimeLocal, rule.endTimeLocal, rule.slotDurationMinutes].join("|");
+      const originalKeys = new Set(expandHours(PATEL_ORIGINAL_HOURS).map(ruleKey));
+      const replaceOriginal =
+        patelRules.length === originalKeys.size &&
+        patelRules.every((rule) => rule.isActive && !rule.deletedAt && originalKeys.has(ruleKey(rule)));
+      if (replaceOriginal) {
+        const deletedAt = new Date();
+        for (const { id } of patelRules) {
+          await tx.providerScheduleRule.update({
+            where: { organizationId_id: { organizationId, id } },
+            data: { deletedAt },
+          });
+          await auditScheduling(
+            "ProviderScheduleRule",
+            id,
+            "Clinic Admin",
+            { deletedAt: deletedAt.toISOString() },
+            { deletedAt: null },
+          );
+        }
+      }
+
+      for (const { id: ruleProviderId, hours, replace } of [
+        { id: providerId, hours: PATEL_HOURS, replace: replaceOriginal },
+        { id: secondProviderId, hours: CHEN_HOURS, replace: false },
+      ]) {
+        const count = await tx.providerScheduleRule.count({ where: { organizationId, providerId: ruleProviderId } });
+        if (count > 0 && !replace) continue;
+        for (const rule of expandHours(hours)) {
+          const row = await tx.providerScheduleRule.create({
+            data: { ...rule, organizationId, providerId: ruleProviderId },
+          });
+          await auditScheduling("ProviderScheduleRule", row.id, "Clinic Admin", { providerId: ruleProviderId, ...rule });
         }
       }
 
@@ -1997,6 +2146,8 @@ async function seed(prisma: PrismaClient) {
         encounters: await tx.encounter.count({ where }),
         encounterDiagnoses: await tx.encounterDiagnosis.count({ where }),
         encounterProcedures: await tx.encounterProcedure.count({ where }),
+        clinicLocationHours: await tx.clinicLocationHours.count({ where }),
+        userLocationAccess: await tx.userLocationAccess.count({ where }),
         providerScheduleRules: await tx.providerScheduleRule.count({ where }),
         appointments: await tx.appointment.count({ where }),
         feeScheduleItems: await tx.feeScheduleItem.count({ where }),

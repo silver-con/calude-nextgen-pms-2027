@@ -244,6 +244,8 @@ model Organization {
   encounterAmendments   EncounterAmendment[]
   appointments          Appointment[]
   providerScheduleRules ProviderScheduleRule[]
+  clinicLocationHours   ClinicLocationHours[]
+  userLocationAccess    UserLocationAccess[]
   feeScheduleItems      FeeScheduleItem[]
   superbills            Superbill[]
   superbillDiagnoses    SuperbillDiagnosis[]
@@ -283,6 +285,8 @@ model ClinicLocation {
   encounters    Encounter[]
   appointments  Appointment[]
   scheduleRules ProviderScheduleRule[]
+  hours         ClinicLocationHours[]
+  userAccess    UserLocationAccess[]
   superbills    Superbill[]
   labOrders     LabOrder[]
   prescriptions Prescription[]
@@ -297,21 +301,24 @@ model ClinicLocation {
 // ─────────────────────────────────────────────
 
 model User {
-  id             String    @id @default(uuid(7)) @db.Uuid
-  organizationId String    @db.Uuid
-  roleId         String    @db.Uuid
+  id                 String    @id @default(uuid(7)) @db.Uuid
+  organizationId     String    @db.Uuid
+  roleId             String    @db.Uuid
   /// Stored lowercase. Globally unique so login needs only an email.
-  email          String    @unique @db.VarChar(254)
-  firstName      String    @db.VarChar(100)
-  lastName       String    @db.VarChar(100)
+  email              String    @unique @db.VarChar(254)
+  firstName          String    @db.VarChar(100)
+  lastName           String    @db.VarChar(100)
   /// Null until real auth is built (dev uses DEV_AUTH_BYPASS).
-  passwordHash   String?
-  mfaEnabled     Boolean   @default(false)
-  isActive       Boolean   @default(true)
-  lastLoginAt    DateTime? @db.Timestamptz(6)
-  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
-  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
-  deletedAt      DateTime? @db.Timestamptz(6)
+  passwordHash       String?
+  mfaEnabled         Boolean   @default(false)
+  isActive           Boolean   @default(true)
+  /// True: every location in the organization. False: only the locations in
+  /// UserLocationAccess, so none when there are no live rows.
+  allLocationsAccess Boolean   @default(true)
+  lastLoginAt        DateTime? @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt          DateTime? @db.Timestamptz(6)
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   /// Composite FK: a user's role must belong to the same organization.
@@ -332,6 +339,7 @@ model User {
   appointmentsProvided    Appointment[]            @relation("AppointmentProvider")
   appointmentsCreated     Appointment[]            @relation("AppointmentCreatedBy")
   scheduleRules           ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
+  locationAccess          UserLocationAccess[]
   superbillsProvided      Superbill[]              @relation("SuperbillProvider")
   superbillsCreated       Superbill[]              @relation("SuperbillCreatedBy")
   billingTransactions     BillingTransaction[]     @relation("BillingTransactionRecordedBy")
@@ -962,6 +970,55 @@ model ProviderScheduleRule {
   @@unique([organizationId, id])
   @@index([organizationId, providerId, dayOfWeek])
   @@index([organizationId, locationId, dayOfWeek])
+}
+
+/// A location's weekly operating hours, one row per day. Active provider
+/// hours must fit inside them (triggers in migration SQL); a day with no live
+/// row is not checked.
+model ClinicLocationHours {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  locationId     String    @db.Uuid
+  /// 0 = Sunday ... 6 = Saturday.
+  dayOfWeek      Int       @db.SmallInt
+  /// 24-hour "HH:MM" in the location's time zone (else the organization's).
+  /// Both required when open and both null when closed (CHECK).
+  openTimeLocal  String?   @db.VarChar(5)
+  closeTimeLocal String?   @db.VarChar(5)
+  isClosed       Boolean   @default(false)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  /// Includes deleted rows: clear deletedAt to bring a day back.
+  @@unique([organizationId, locationId, dayOfWeek])
+}
+
+/// Locations a staff member can access when User.allLocationsAccess is false.
+model UserLocationAccess {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  userId         String    @db.Uuid
+  locationId     String    @db.Uuid
+  /// Selected on login. At most one live default per user (partial unique
+  /// index in migration SQL).
+  isDefault      Boolean   @default(false)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user         User           @relation(fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict)
+  location     ClinicLocation @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  /// Includes deleted rows: clear deletedAt to give access back.
+  @@unique([organizationId, userId, locationId])
+  @@index([organizationId, locationId])
 }
 
 // ─────────────────────────────────────────────

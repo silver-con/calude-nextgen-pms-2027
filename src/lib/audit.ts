@@ -5,6 +5,7 @@ import { isIP } from "node:net";
 import { headers } from "next/headers";
 import type { AuditAction, Prisma } from "@/app/generated/prisma/client";
 import { getCurrentSession, type Session, UnauthorizedError } from "./auth";
+import { PLATFORM_ROLE } from "./clinic-defaults";
 import { type DbClient, prisma } from "./prisma";
 
 const USER_AGENT_MAX_LENGTH = 512;
@@ -77,5 +78,20 @@ export async function recordAuditLog(event: AuditEvent, options: AuditOptions = 
       resourceId: event.resourceId,
       changes: event.changes,
     },
+  });
+}
+
+/**
+ * Records a platform admin's change to a clinic twice: in the platform's own
+ * log, naming the user, and in the clinic's log. An entry can only name a user
+ * of its own organization, so the clinic's copy has the role but no user.
+ */
+export async function recordPlatformAuditLog(
+  event: AuditEvent,
+  { db, session, clinicId }: { db: DbClient; session: Session; clinicId: string },
+) {
+  const { ipAddress, userAgent } = await recordAuditLog(event, { db, session });
+  await db.auditLog.create({
+    data: { ...event, organizationId: clinicId, actorUserId: null, actorRole: PLATFORM_ROLE, ipAddress, userAgent },
   });
 }

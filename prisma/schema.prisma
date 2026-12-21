@@ -211,18 +211,22 @@ enum PrescriptionStatus {
 
 /// Top-level tenant: a medical group or solo practice.
 model Organization {
-  id        String    @id @default(uuid(7)) @db.Uuid
-  name      String    @db.VarChar(200)
+  id         String    @id @default(uuid(7)) @db.Uuid
+  name       String    @db.VarChar(200)
   /// Type 2 (organizational) NPI, 10 digits.
-  npi       String?   @unique @db.VarChar(10)
+  npi        String?   @unique @db.VarChar(10)
   /// Federal EIN, stored as "12-3456789".
-  taxId     String?   @db.VarChar(10)
+  taxId      String?   @db.VarChar(10)
   /// IANA time zone, e.g. "America/Chicago".
-  timezone  String    @db.VarChar(64)
-  isActive  Boolean   @default(true)
-  createdAt DateTime  @default(now()) @db.Timestamptz(6)
-  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
-  deletedAt DateTime? @db.Timestamptz(6)
+  timezone   String    @db.VarChar(64)
+  /// False: suspended. Its staff cannot use the app; its data is kept.
+  isActive   Boolean   @default(true)
+  /// The software owner's own organization, not a clinic. At most one. It never
+  /// changes, cannot be suspended and cannot hold patients (migration SQL).
+  isPlatform Boolean   @default(false)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt  DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt  DateTime? @db.Timestamptz(6)
 
   locations             ClinicLocation[]
   users                 User[]
@@ -315,6 +319,9 @@ model User {
   /// True: every location in the organization. False: only the locations in
   /// UserLocationAccess, so none when there are no live rows.
   allLocationsAccess Boolean   @default(true)
+  /// May manage clinics at /platform-admin. Only allowed in the platform
+  /// organization (trigger in migration SQL).
+  isPlatformAdmin    Boolean   @default(false)
   lastLoginAt        DateTime? @db.Timestamptz(6)
   createdAt          DateTime  @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime  @updatedAt @db.Timestamptz(6)

@@ -13,6 +13,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import type { Prisma } from "../app/generated/prisma/client";
 import { localDateTimeIn, zonedTimeToUtc } from "../src/lib/clinical-input";
+import { FEE_SCHEDULE, PERMISSIONS, PLATFORM_NAME, PLATFORM_ROLE, ROLES } from "../src/lib/clinic-defaults";
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -49,64 +50,17 @@ const LOCATION_HOURS = Array.from({ length: 7 }, (_, dayOfWeek) =>
     : { dayOfWeek, isClosed: true, openTimeLocal: null, closeTimeLocal: null },
 );
 
-const PERMISSIONS = [
-  { key: "patient.view", category: "Patients", description: "View patient demographics and charts" },
-  { key: "patient.edit", category: "Patients", description: "Create and edit patient records" },
-  { key: "schedule.view", category: "Scheduling", description: "View appointment schedules" },
-  { key: "schedule.manage", category: "Scheduling", description: "Book, reschedule and cancel appointments" },
-  { key: "soap.view", category: "Clinical", description: "View SOAP notes" },
-  { key: "soap.edit", category: "Clinical", description: "Create and edit SOAP notes" },
-  { key: "rx.prescribe", category: "Clinical", description: "Prescribe medications" },
-  { key: "billing.view", category: "Billing", description: "View claims, charges and payments" },
-  { key: "billing.manage", category: "Billing", description: "Create and manage claims and payments" },
-  { key: "users.manage", category: "Admin", description: "Manage staff accounts, roles and permissions" },
-  { key: "audit.view", category: "Admin", description: "View the HIPAA audit log" },
-] as const;
+// One user per standard role. The roles themselves are in clinic-defaults.ts.
+const ROLE_USERS: Record<(typeof ROLES)[number]["name"], { firstName: string; lastName: string; email: string }> = {
+  "Clinic Admin": { firstName: "Maria", lastName: "Gonzalez", email: "maria.gonzalez@democlinic.local" },
+  Provider: { firstName: "James", lastName: "Patel", email: "james.patel@democlinic.local" },
+  Receptionist: { firstName: "Emily", lastName: "Carter", email: "emily.carter@democlinic.local" },
+  Biller: { firstName: "David", lastName: "Nguyen", email: "david.nguyen@democlinic.local" },
+};
 
-type PermissionKey = (typeof PERMISSIONS)[number]["key"];
+const PLATFORM_ADMIN = { firstName: "Platform", lastName: "Admin", email: "platform.admin@nextgenpms.local" };
 
-const ROLES: {
-  name: string;
-  description: string;
-  permissions: readonly PermissionKey[];
-  user: { firstName: string; lastName: string; email: string };
-}[] = [
-  {
-    name: "Clinic Admin",
-    description: "Full access to the clinic",
-    permissions: PERMISSIONS.map((p) => p.key),
-    user: { firstName: "Maria", lastName: "Gonzalez", email: "maria.gonzalez@democlinic.local" },
-  },
-  {
-    name: "Provider",
-    description: "Clinical staff who see patients and prescribe",
-    permissions: [
-      "patient.view",
-      "patient.edit",
-      "schedule.view",
-      "schedule.manage",
-      "soap.view",
-      "soap.edit",
-      "rx.prescribe",
-      "billing.view",
-    ],
-    user: { firstName: "James", lastName: "Patel", email: "james.patel@democlinic.local" },
-  },
-  {
-    name: "Receptionist",
-    description: "Front desk: patient check-in and scheduling",
-    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage"],
-    user: { firstName: "Emily", lastName: "Carter", email: "emily.carter@democlinic.local" },
-  },
-  {
-    name: "Biller",
-    description: "Billing and claims",
-    permissions: ["patient.view", "billing.view", "billing.manage"],
-    user: { firstName: "David", lastName: "Nguyen", email: "david.nguyen@democlinic.local" },
-  },
-];
-
-// A second user with the Provider role. ROLES has one user per role, and the
+// A second user with the Provider role. ROLE_USERS has one user per role, and the
 // sample clinical data belongs to that one.
 const SECOND_PROVIDER = { firstName: "Sarah", lastName: "Chen", email: "sarah.chen@democlinic.local" };
 
@@ -799,20 +753,6 @@ const APPOINTMENTS: Record<string, SeedAppointment> = {
   },
 };
 
-// Clinic charge master, in cents. Made-up sample fees, not payer rates.
-const FEE_SCHEDULE = [
-  { cptCode: "99202", description: "New patient office visit, straightforward", standardFeeCents: 95_00 },
-  { cptCode: "99203", description: "New patient office visit, low complexity", standardFeeCents: 145_00 },
-  { cptCode: "99204", description: "New patient office visit, moderate complexity", standardFeeCents: 210_00 },
-  { cptCode: "99205", description: "New patient office visit, high complexity", standardFeeCents: 280_00 },
-  { cptCode: "99212", description: "Established patient office visit, straightforward", standardFeeCents: 75_00 },
-  { cptCode: "99213", description: "Established patient office visit, low complexity", standardFeeCents: 115_00 },
-  { cptCode: "99214", description: "Established patient office visit, moderate complexity", standardFeeCents: 165_00 },
-  { cptCode: "99215", description: "Established patient office visit, high complexity", standardFeeCents: 225_00 },
-  { cptCode: "20610", description: "Large joint injection or aspiration, without ultrasound", standardFeeCents: 140_00 },
-  { cptCode: "J3301", description: "Triamcinolone acetonide injection, per 10 mg", standardFeeCents: 25_00 },
-];
-
 // Claim for Robert Thompson's signed December 1 encounter. Charges are $405.00
 // (165 + 140 + 4 x 25). With a made-up Medicare allowed amount of $198.00,
 // Medicare writes off $207.00 and pays 80% ($158.40), leaving $39.60 for the
@@ -1129,9 +1069,56 @@ function getOrThrow<T>(map: Map<string, T>, key: string): T {
   return value;
 }
 
+/** The software owner's organization and its one user, who can manage clinics but sees no patients. */
+async function seedPlatform(tx: Prisma.TransactionClient) {
+  const existing = await tx.organization.findFirst({ where: { isPlatform: true }, select: { id: true } });
+  const { id: organizationId } =
+    existing ??
+    (await tx.organization.create({
+      data: { name: PLATFORM_NAME, timezone: ORGANIZATION.timezone, isPlatform: true },
+      select: { id: true },
+    }));
+
+  // Its only permission: reading its own audit log.
+  const permission = PERMISSIONS.find(({ key }) => key === "audit.view")!;
+  const { id: permissionId } = await tx.permission.upsert({
+    where: { organizationId_key: { organizationId, key: permission.key } },
+    create: { ...permission, organizationId },
+    update: { category: permission.category, description: permission.description },
+  });
+  const { id: roleId } = await tx.role.upsert({
+    where: { organizationId_name: { organizationId, name: PLATFORM_ROLE } },
+    create: { organizationId, name: PLATFORM_ROLE, description: "Manages clinic organizations", isSystem: true },
+    update: {},
+  });
+  await tx.rolePermission.createMany({ data: [{ organizationId, roleId, permissionId }], skipDuplicates: true });
+  const { id: userId } = await tx.user.upsert({
+    where: { email: PLATFORM_ADMIN.email, organizationId },
+    create: { ...PLATFORM_ADMIN, organizationId, roleId, isPlatformAdmin: true },
+    update: {},
+  });
+
+  if (!existing) {
+    await tx.auditLog.create({
+      data: {
+        organizationId,
+        actorUserId: userId,
+        actorRole: PLATFORM_ROLE,
+        action: "CREATE",
+        resourceType: "Organization",
+        resourceId: organizationId,
+        userAgent: "prisma-seed",
+        changes: { before: null, after: { name: PLATFORM_NAME, isPlatform: true, platformAdmin: PLATFORM_ADMIN.email } },
+      },
+    });
+  }
+}
+
 async function seed(prisma: PrismaClient) {
   return prisma.$transaction(
     async (tx) => {
+      await seedPlatform(tx);
+
       const { id: organizationId, timezone } = await tx.organization.upsert({
         where: { npi: ORGANIZATION.npi },
         create: ORGANIZATION,
@@ -1164,7 +1151,8 @@ async function seed(prisma: PrismaClient) {
       }
 
       const userIds = new Map<string, string>();
-      for (const { name, description, permissions, user } of ROLES) {
+      for (const { name, description, permissions } of ROLES) {
+        const user = ROLE_USERS[name];
         const { id: roleId } = await tx.role.upsert({
           where: { organizationId_name: { organizationId, name } },
           create: { organizationId, name, description, isSystem: true },
@@ -2129,6 +2117,7 @@ async function seed(prisma: PrismaClient) {
 
       const where = { organizationId };
       const counts = {
+        platformAdmins: await tx.user.count({ where: { isPlatformAdmin: true } }),
         organizations: await tx.organization.count({ where: { id: organizationId } }),
         locations: await tx.clinicLocation.count({ where }),
         permissions: await tx.permission.count({ where }),

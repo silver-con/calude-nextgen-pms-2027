@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { RefreshOnReturn } from "@/src/components/billing/refresh-on-return";
 import { KpiCards } from "@/src/components/dashboard/kpi-cards";
@@ -38,6 +39,9 @@ async function Dashboard() {
       </>
     );
   }
+
+  // Platform admins belong to no clinic, so there is nothing to show here.
+  if (session.isPlatformAdmin) redirect("/platform-admin");
 
   const permissions = await getEffectivePermissions(session.userId, session.organizationId);
   const data = await loadDashboard(session, permissions);

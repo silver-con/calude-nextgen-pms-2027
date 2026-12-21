@@ -1,7 +1,7 @@
 // Document upload. A route instead of a Server Action, because actions accept
 // only 1 MB by default. Everything is checked here and again when saving.
 import type { NextRequest } from "next/server";
-import { ForbiddenError, getCurrentSession, getEffectivePermissions } from "@/src/lib/auth";
+import { ForbiddenError, getApiSession, getEffectivePermissions } from "@/src/lib/auth";
 import { ClinicalInputError } from "@/src/lib/clinical";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
 import { FILE_TOO_LARGE, type DocumentItem, MAX_FILE_BYTES } from "@/src/lib/document-format";
@@ -29,7 +29,7 @@ function isSameOrigin(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest, { params }: RouteContext<"/api/patients/[patientId]/documents">) {
-  const session = await getCurrentSession();
+  const session = await getApiSession();
   if (!session) return fail(401, { form: "You are not signed in." });
   if (!isSameOrigin(request)) return fail(403, { form: "This upload didn't come from the app." });
   const access = getDocumentAccess(await getEffectivePermissions(session.userId, session.organizationId));

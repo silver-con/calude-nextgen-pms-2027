@@ -1,0 +1,79 @@
+// What every clinic starts with. Used by the seed for the demo clinic and by
+// clinic onboarding, so both get the same permissions, roles and sample fees.
+
+/** The software owner's organization, and the role of its users. */
+export const PLATFORM_NAME = "NextGen Platform";
+export const PLATFORM_ROLE = "Platform Super-Admin";
+
+export const CLINIC_ADMIN_ROLE = "Clinic Admin";
+
+export const PERMISSIONS = [
+  { key: "patient.view", category: "Patients", description: "View patient demographics and charts" },
+  { key: "patient.edit", category: "Patients", description: "Create and edit patient records" },
+  { key: "schedule.view", category: "Scheduling", description: "View appointment schedules" },
+  { key: "schedule.manage", category: "Scheduling", description: "Book, reschedule and cancel appointments" },
+  { key: "soap.view", category: "Clinical", description: "View SOAP notes" },
+  { key: "soap.edit", category: "Clinical", description: "Create and edit SOAP notes" },
+  { key: "rx.prescribe", category: "Clinical", description: "Prescribe medications" },
+  { key: "billing.view", category: "Billing", description: "View claims, charges and payments" },
+  { key: "billing.manage", category: "Billing", description: "Create and manage claims and payments" },
+  { key: "users.manage", category: "Admin", description: "Manage staff accounts, roles and permissions" },
+  { key: "audit.view", category: "Admin", description: "View the HIPAA audit log" },
+] as const;
+
+export type PermissionKey = (typeof PERMISSIONS)[number]["key"];
+type RoleName = typeof CLINIC_ADMIN_ROLE | "Provider" | "Receptionist" | "Biller";
+
+export const ROLES: { name: RoleName; description: string; permissions: readonly PermissionKey[] }[] = [
+  {
+    name: CLINIC_ADMIN_ROLE,
+    description: "Full access to the clinic",
+    permissions: PERMISSIONS.map(({ key }) => key),
+  },
+  {
+    name: "Provider",
+    description: "Clinical staff who see patients and prescribe",
+    permissions: [
+      "patient.view",
+      "patient.edit",
+      "schedule.view",
+      "schedule.manage",
+      "soap.view",
+      "soap.edit",
+      "rx.prescribe",
+      "billing.view",
+    ],
+  },
+  {
+    name: "Receptionist",
+    description: "Front desk: patient check-in and scheduling",
+    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage"],
+  },
+  {
+    name: "Biller",
+    description: "Billing and claims",
+    permissions: ["patient.view", "billing.view", "billing.manage"],
+  },
+];
+
+/** Last number issued, so the first ones are MRN-000101, CLM-001001, LAB-001001 and RX-001001. */
+export const SEQUENCES = [
+  { key: "MRN", lastValue: 100 },
+  { key: "CLM", lastValue: 1000 },
+  { key: "LAB", lastValue: 1000 },
+  { key: "RX", lastValue: 1000 },
+];
+
+/** Starter charge master, in cents. Made-up sample fees, not payer rates: each clinic must review them. */
+export const FEE_SCHEDULE = [
+  { cptCode: "99202", description: "New patient office visit, straightforward", standardFeeCents: 95_00 },
+  { cptCode: "99203", description: "New patient office visit, low complexity", standardFeeCents: 145_00 },
+  { cptCode: "99204", description: "New patient office visit, moderate complexity", standardFeeCents: 210_00 },
+  { cptCode: "99205", description: "New patient office visit, high complexity", standardFeeCents: 280_00 },
+  { cptCode: "99212", description: "Established patient office visit, straightforward", standardFeeCents: 75_00 },
+  { cptCode: "99213", description: "Established patient office visit, low complexity", standardFeeCents: 115_00 },
+  { cptCode: "99214", description: "Established patient office visit, moderate complexity", standardFeeCents: 165_00 },
+  { cptCode: "99215", description: "Established patient office visit, high complexity", standardFeeCents: 225_00 },
+  { cptCode: "20610", description: "Large joint injection or aspiration, without ultrasound", standardFeeCents: 140_00 },
+  { cptCode: "J3301", description: "Triamcinolone acetonide injection, per 10 mg", standardFeeCents: 25_00 },
+];

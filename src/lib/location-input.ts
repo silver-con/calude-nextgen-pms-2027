@@ -12,7 +12,7 @@ const LOCAL_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const isClean = (errors: ClinicalErrors) => Object.keys(errors).length === 0;
 
 /** NPIs end in a Luhn check digit, calculated with the prefix 80840. */
-function isNpi(value: string): boolean {
+export function isNpi(value: string): boolean {
   if (!/^\d{10}$/.test(value)) return false;
   const sum = [...`80840${value}`].reverse().reduce((total, char, index) => {
     const digit = Number(char) * (index % 2 === 1 ? 2 : 1);

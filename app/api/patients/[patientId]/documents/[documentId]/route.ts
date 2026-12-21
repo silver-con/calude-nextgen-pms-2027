@@ -2,7 +2,7 @@
 // it (?download=1) records EXPORT, before any of the file is sent.
 import { Readable } from "node:stream";
 import type { NextRequest } from "next/server";
-import { getCurrentSession, getEffectivePermissions } from "@/src/lib/auth";
+import { getApiSession, getEffectivePermissions } from "@/src/lib/auth";
 import { contentDisposition } from "@/src/lib/document-storage";
 import { getDocumentAccess, openDocument } from "@/src/lib/documents";
 import { parseId } from "@/src/lib/lab-input";
@@ -16,7 +16,7 @@ export async function GET(
   request: NextRequest,
   { params }: RouteContext<"/api/patients/[patientId]/documents/[documentId]">,
 ) {
-  const session = await getCurrentSession();
+  const session = await getApiSession();
   if (!session) return refuse(401, "You are not signed in.");
   const access = getDocumentAccess(await getEffectivePermissions(session.userId, session.organizationId));
   if (!access.canView) return refuse(403, "You don't have permission to view patient documents.");

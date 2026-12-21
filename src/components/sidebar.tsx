@@ -33,9 +33,28 @@ const SECTIONS: { title: string; items: NavItem[] }[] = [
   },
 ];
 
-export function Sidebar({ organizationName, permissions }: { organizationName: string; permissions: string[] }) {
+/** Platform admins belong to no clinic, so they get their own short menu. */
+const PLATFORM_SECTIONS: typeof SECTIONS = [
+  {
+    title: "Platform",
+    items: [
+      { label: "Platform Admin", href: "/platform-admin" },
+      { label: "Audit Logs", href: "/admin/audit-logs", permission: "audit.view" },
+    ],
+  },
+];
+
+export function Sidebar({
+  organizationName,
+  permissions,
+  isPlatformAdmin,
+}: {
+  organizationName: string;
+  permissions: string[];
+  isPlatformAdmin: boolean;
+}) {
   const pathname = usePathname();
-  const sections = SECTIONS.map(({ title, items }) => ({
+  const sections = (isPlatformAdmin ? PLATFORM_SECTIONS : SECTIONS).map(({ title, items }) => ({
     title,
     items: items.filter(({ permission }) => !permission || permissions.includes(permission)),
   })).filter(({ items }) => items.length > 0);

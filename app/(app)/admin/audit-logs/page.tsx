@@ -14,6 +14,7 @@ import {
   parseAuditLogQuery,
   VIEW_AUDIT_LOG,
 } from "@/src/lib/audit-logs";
+import { PLATFORM_NAME, PLATFORM_ROLE } from "@/src/lib/clinic-defaults";
 
 export const metadata: Metadata = { title: "Audit Logs | NextGen PMS" };
 
@@ -65,7 +66,7 @@ async function AuditLogTable({ searchParams }: Pick<PageProps<"/admin/audit-logs
   return (
     <>
       <p className="mt-1 mb-5 text-sm text-slate-600">
-        Read-only record of activity in your clinic. Times are in {timezone}.
+        Read-only record of activity in {session.organizationName}. Times are in {timezone}.
       </p>
       <AuditLogFilters filters={filters} actions={AUDIT_ACTIONS} staff={staff} />
       {entries.length === 0 ? (
@@ -95,7 +96,8 @@ async function AuditLogTable({ searchParams }: Pick<PageProps<"/admin/audit-logs
                       </time>
                     </td>
                     <td className="px-4 py-3">
-                      {(entry.actorUserId && staffNames.get(entry.actorUserId)) ?? "Unknown user"}
+                      {(entry.actorUserId && staffNames.get(entry.actorUserId)) ??
+                        (entry.actorRole === PLATFORM_ROLE ? PLATFORM_NAME : "Unknown user")}
                       <span className="block text-xs text-slate-500">{entry.actorRole}</span>
                     </td>
                     <td className="px-4 py-3">

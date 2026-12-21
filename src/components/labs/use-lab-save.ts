@@ -30,7 +30,7 @@ export function useLabSave(onSaved: OnSaved) {
 export const LEAVE_MESSAGE = "This lab order has unsaved changes. Leave without saving?";
 
 /** Asks before a link or tab close would drop unsaved edits. */
-export function useLeaveWarning(active: boolean) {
+export function useLeaveWarning(active: boolean, message = LEAVE_MESSAGE) {
   useEffect(() => {
     if (!active) return;
     const beforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -38,7 +38,7 @@ export function useLeaveWarning(active: boolean) {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
       if (!link || link.getAttribute("target") === "_blank") return;
-      if (!window.confirm(LEAVE_MESSAGE)) {
+      if (!window.confirm(message)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -50,5 +50,5 @@ export function useLeaveWarning(active: boolean) {
       window.removeEventListener("beforeunload", beforeUnload);
       document.removeEventListener("click", onClick, true);
     };
-  }, [active]);
+  }, [active, message]);
 }

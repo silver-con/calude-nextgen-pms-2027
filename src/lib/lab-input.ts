@@ -44,14 +44,15 @@ export type CorrectionInput = ResultValues & { resultedAt: Date };
 
 type Fields = Record<string, unknown>;
 
-const asFields = (value: unknown): Fields => (typeof value === "object" && value !== null ? (value as Fields) : {});
+export const asFields = (value: unknown): Fields => (typeof value === "object" && value !== null ? (value as Fields) : {});
 const asList = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 export function parseId(value: unknown): string | null {
   return typeof value === "string" && UUID.test(value) ? value.toLowerCase() : null;
 }
 
-class Reader {
+/** Reads fields from an untrusted payload and collects their errors. */
+export class Reader {
   constructor(
     private readonly fields: Fields,
     private readonly errors: ClinicalErrors,

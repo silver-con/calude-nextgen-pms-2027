@@ -3,14 +3,14 @@ import { AllergyAlertStrip } from "@/src/components/clinical/allergy-alert-strip
 import { COVERAGE_LABELS, formatAge, formatDate, PRIORITY_LABELS, SEX_LABELS, toIsoDate } from "@/src/lib/patient-format";
 import type { PatientChart } from "@/src/lib/patients";
 
-export type ChartTab = "face-sheet" | "clinical" | "soap-notes" | "labs";
+export type ChartTab = "face-sheet" | "clinical" | "soap-notes" | "labs" | "rx";
 
 const CHART_TABS: { label: string; tab?: ChartTab; path?: string }[] = [
   { label: "Face Sheet", tab: "face-sheet", path: "" },
   { label: "Clinical Profile", tab: "clinical", path: "/clinical" },
   { label: "SOAP Notes", tab: "soap-notes", path: "/encounters" },
   { label: "Labs & Orders", tab: "labs", path: "/labs" },
-  { label: "Medications & Rx" },
+  { label: "Medications & Rx", tab: "rx", path: "/rx" },
   { label: "Documents" },
 ];
 

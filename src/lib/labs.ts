@@ -251,7 +251,7 @@ async function updateOrder(
   await audit(tx, session, "UPDATE", ORDER, current.id, { before: changes.before, after: { ...changes.after, ...context } });
 }
 
-async function checkVisit(tx: Tx, organizationId: string, patientId: string, encounterId: string | null) {
+export async function checkVisit(tx: Tx, organizationId: string, patientId: string, encounterId: string | null) {
   if (!encounterId) return;
   const visit = await tx.encounter.findFirst({
     where: { id: encounterId, organizationId, patientId, deletedAt: null },

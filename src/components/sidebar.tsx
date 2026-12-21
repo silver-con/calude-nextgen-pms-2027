@@ -7,16 +7,17 @@ type NavItem = {
   label: string;
   /** Items without an href are not built yet. */
   href?: string;
-  /** Set when opening the page is an audited VIEW. */
+  /** Set when opening the page is an audited VIEW, or when preloading it would run many queries. */
   noPrefetch?: boolean;
-  /** Hidden from users who lack this permission. */
-  permission: string;
+  /** Hidden from users who lack this permission. Items without one are for all staff. */
+  permission?: string;
 };
 
 const SECTIONS: { title: string; items: NavItem[] }[] = [
   {
     title: "Clinic",
     items: [
+      { label: "Dashboard", href: "/", noPrefetch: true },
       { label: "Patients", href: "/patients", permission: "patient.view" },
       { label: "Schedule", href: "/schedule", noPrefetch: true, permission: "schedule.view" },
       { label: "Billing", href: "/billing", permission: "billing.view" },
@@ -35,7 +36,7 @@ export function Sidebar({ organizationName, permissions }: { organizationName: s
   const pathname = usePathname();
   const sections = SECTIONS.map(({ title, items }) => ({
     title,
-    items: items.filter((item) => permissions.includes(item.permission)),
+    items: items.filter(({ permission }) => !permission || permissions.includes(permission)),
   })).filter(({ items }) => items.length > 0);
 
   return (

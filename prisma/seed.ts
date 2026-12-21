@@ -811,6 +811,103 @@ const SAMPLE_CLAIM = {
   ],
 } as const;
 
+// Sample lab orders, keyed by "First Last" and linked to the sample visit on
+// `encounterDate`. Each starts as a DRAFT with its tests, is ordered and
+// collected, and gets its results, as the app will do. One with `review` is
+// then signed off by the Provider; one without waits at FINAL_RESULTS. Values
+// are made up. LOINC codes were checked against the NLM LOINC lookup.
+type SeedLabOrder = {
+  encounterDate: Date;
+  performingLabName: string;
+  priority: "ROUTINE" | "STAT" | "FASTING";
+  clinicalNotes: string;
+  orderedAt: Date;
+  collectedAt: Date;
+  resultedAt: Date;
+  tests: (Prisma.LabOrderTestUncheckedCreateWithoutLabOrderInput & {
+    analytes: Pick<
+      Prisma.LabResultItemUncheckedCreateInput,
+      "analyteName" | "loincCode" | "resultValue" | "unit" | "referenceRange" | "abnormalFlag" | "notes"
+    >[];
+  })[];
+  review?: { reviewedAt: Date; reviewNotes: string };
+};
+
+const LAB_ORDERS: Record<string, SeedLabOrder> = {
+  // The fasting lipid panel planned at the December 1 visit. LDL is calculated:
+  // 212 - 38 - 285 / 5 = 117.
+  "Robert Thompson": {
+    encounterDate: at("2026-12-01T16:00:00Z"),
+    performingLabName: "Quest Diagnostics",
+    priority: "FASTING",
+    clinicalNotes: "Fast 10 to 12 hours. On atorvastatin 20 mg nightly and metformin 500 mg twice daily.",
+    orderedAt: at("2026-12-01T16:50:00Z"),
+    collectedAt: at("2026-12-08T14:20:00Z"),
+    resultedAt: at("2026-12-09T13:05:00Z"),
+    tests: [
+      {
+        testCode: "24331-1",
+        cptCode: "80061",
+        testName: "Lipid Panel",
+        icd10Codes: "E78.5, E11.9",
+        specimenType: "Serum",
+        analytes: [
+          { analyteName: "Total Cholesterol", loincCode: "2093-3", resultValue: "212", unit: "mg/dL", referenceRange: "< 200 mg/dL", abnormalFlag: "HIGH" },
+          { analyteName: "Triglycerides", loincCode: "2571-8", resultValue: "285", unit: "mg/dL", referenceRange: "< 150 mg/dL", abnormalFlag: "HIGH" },
+          { analyteName: "HDL Cholesterol", loincCode: "2085-9", resultValue: "38", unit: "mg/dL", referenceRange: ">= 40 mg/dL", abnormalFlag: "LOW" },
+          { analyteName: "LDL Cholesterol", loincCode: "13457-7", resultValue: "117", unit: "mg/dL", referenceRange: "< 100 mg/dL", abnormalFlag: "HIGH", notes: "Calculated." },
+        ],
+      },
+      {
+        testCode: "4548-4",
+        cptCode: "83036",
+        testName: "Hemoglobin A1c",
+        icd10Codes: "E11.9",
+        specimenType: "Whole Blood",
+        analytes: [
+          { analyteName: "Hemoglobin A1c", loincCode: "4548-4", resultValue: "7.2", unit: "%", referenceRange: "< 5.7 %", abnormalFlag: "HIGH" },
+        ],
+      },
+    ],
+    review: {
+      reviewedAt: at("2026-12-10T15:40:00Z"),
+      reviewNotes: "Discussed results with patient by phone. Triglycerides and LDL above goal; A1c stable. Continue current medications, work on diet, recheck at the 3-month visit.",
+    },
+  },
+  // Not reviewed on purpose, to test provider sign-off.
+  "Sofia Ramirez": {
+    encounterDate: at("2026-12-18T15:30:00Z"),
+    performingLabName: "Labcorp",
+    priority: "ROUTINE",
+    clinicalNotes: "Recurrent headaches. Taking levothyroxine daily; TSH was 2.1 in September.",
+    orderedAt: at("2026-12-18T15:50:00Z"),
+    collectedAt: at("2026-12-18T16:05:00Z"),
+    resultedAt: at("2026-12-19T14:30:00Z"),
+    tests: [
+      {
+        testCode: "3016-3",
+        cptCode: "84443",
+        testName: "Thyroid Stimulating Hormone (TSH)",
+        icd10Codes: "E03.9",
+        specimenType: "Serum",
+        analytes: [
+          { analyteName: "TSH", loincCode: "3016-3", resultValue: "6.84", unit: "uIU/mL", referenceRange: "0.45 - 4.50 uIU/mL", abnormalFlag: "HIGH" },
+        ],
+      },
+      {
+        testCode: "3024-7",
+        cptCode: "84439",
+        testName: "Free T4",
+        icd10Codes: "E03.9",
+        specimenType: "Serum",
+        analytes: [
+          { analyteName: "Free T4", loincCode: "3024-7", resultValue: "1.02", unit: "ng/dL", referenceRange: "0.82 - 1.77 ng/dL", abnormalFlag: "NORMAL" },
+        ],
+      },
+    ],
+  },
+};
+
 /** A wall-clock time at the clinic, `dayOffset` days from today, as UTC. */
 function clinicTime(dayOffset: number, time: string, timeZone: string): Date {
   const day = new Date(`${localDateTimeIn(timeZone).slice(0, 10)}T00:00:00Z`);
@@ -1353,6 +1450,120 @@ async function seed(prisma: PrismaClient) {
         await setStatus({ status: "ACCEPTED" }, { status: "PARTIALLY_PAID" });
       }
 
+      // Sample lab orders, added only while the patient has no lab orders.
+      const auditLab = (action: "CREATE" | "UPDATE", resourceType: string, resourceId: string, changes: Prisma.InputJsonObject) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: providerId,
+            actorRole: "Provider",
+            action,
+            resourceType,
+            resourceId,
+            userAgent: "prisma-seed",
+            changes,
+          },
+        });
+
+      for (const [fullName, sample] of Object.entries(LAB_ORDERS)) {
+        const [firstName, lastName] = fullName.split(" ");
+        const encounter = await tx.encounter.findFirst({
+          where: { organizationId, encounterDate: sample.encounterDate, deletedAt: null, patient: { firstName, lastName } },
+          select: { id: true, patientId: true },
+        });
+        if (!encounter) {
+          console.log(`Skipped the sample lab order for ${fullName}: the sample visit was not found.`);
+          continue;
+        }
+        const { patientId } = encounter;
+        if ((await tx.labOrder.count({ where: { organizationId, patientId } })) > 0) continue;
+
+        const { lastValue } = await tx.organizationSequence.upsert({
+          where: { organizationId_key: { organizationId, key: "LAB" } },
+          create: { organizationId, key: "LAB", lastValue: 1001 },
+          update: { lastValue: { increment: 1 } },
+        });
+        const { performingLabName, priority, clinicalNotes, orderedAt, collectedAt, resultedAt, review } = sample;
+        const order = await tx.labOrder.create({
+          data: {
+            organizationId,
+            orderNumber: `LAB-${String(lastValue).padStart(6, "0")}`,
+            patientId,
+            encounterId: encounter.id,
+            orderingProviderId: providerId,
+            locationId,
+            performingLabName,
+            priority,
+            clinicalNotes,
+            createdByUserId: providerId,
+          },
+        });
+        const testIds: string[] = [];
+        for (const { testCode, cptCode, testName, icd10Codes, specimenType } of sample.tests) {
+          const { id } = await tx.labOrderTest.create({
+            data: { testCode, cptCode, testName, icd10Codes, specimenType, organizationId, labOrderId: order.id },
+          });
+          testIds.push(id);
+        }
+        await auditLab("CREATE", "LabOrder", order.id, {
+          before: null,
+          after: {
+            orderNumber: order.orderNumber,
+            patientId,
+            encounterId: encounter.id,
+            performingLabName,
+            priority,
+            status: "DRAFT",
+            tests: sample.tests.map((test) => test.testName),
+          },
+        });
+
+        const updateOrder = async (
+          before: Prisma.InputJsonObject & { status: string },
+          data: Pick<
+            Prisma.LabOrderUncheckedUpdateInput,
+            "status" | "orderedAt" | "collectedAt" | "reviewedAt" | "reviewedByUserId" | "reviewNotes"
+          >,
+        ) => {
+          await tx.labOrder.update({ where: { organizationId_id: { organizationId, id: order.id } }, data });
+          // JSON round trip turns dates into ISO strings.
+          await auditLab("UPDATE", "LabOrder", order.id, { before, after: JSON.parse(JSON.stringify(data)) });
+        };
+        await updateOrder({ status: "DRAFT", orderedAt: null }, { status: "ORDERED", orderedAt });
+        await updateOrder({ status: "ORDERED", collectedAt: null }, { status: "SPECIMEN_COLLECTED", collectedAt });
+        for (const [index, { analytes }] of sample.tests.entries()) {
+          for (const analyte of analytes) {
+            const row = await tx.labResultItem.create({
+              data: {
+                ...analyte,
+                organizationId,
+                labOrderId: order.id,
+                labOrderTestId: testIds[index],
+                resultedAt,
+                recordedByUserId: providerId,
+              },
+            });
+            await auditLab("CREATE", "LabResultItem", row.id, {
+              before: null,
+              after: {
+                labOrderId: order.id,
+                analyteName: row.analyteName,
+                resultValue: row.resultValue,
+                unit: row.unit,
+                abnormalFlag: row.abnormalFlag,
+              },
+            });
+          }
+        }
+        await updateOrder({ status: "SPECIMEN_COLLECTED" }, { status: "FINAL_RESULTS" });
+        if (review) {
+          await updateOrder(
+            { status: "FINAL_RESULTS", reviewedAt: null, reviewedByUserId: null, reviewNotes: null },
+            { status: "REVIEWED", ...review, reviewedByUserId: providerId },
+          );
+        }
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -1379,6 +1590,9 @@ async function seed(prisma: PrismaClient) {
         superbillDiagnoses: await tx.superbillDiagnosis.count({ where }),
         superbillLineItems: await tx.superbillLineItem.count({ where }),
         billingTransactions: await tx.billingTransaction.count({ where }),
+        labOrders: await tx.labOrder.count({ where }),
+        labOrderTests: await tx.labOrderTest.count({ where }),
+        labResultItems: await tx.labResultItem.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },

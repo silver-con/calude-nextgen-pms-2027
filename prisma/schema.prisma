@@ -163,6 +163,32 @@ enum BillingTransactionType {
   REFUND
 }
 
+enum LabOrderPriority {
+  ROUTINE
+  STAT
+  FASTING
+}
+
+enum LabOrderStatus {
+  DRAFT
+  ORDERED
+  SPECIMEN_COLLECTED
+  IN_PROGRESS
+  PARTIAL_RESULTS
+  FINAL_RESULTS
+  REVIEWED
+  CANCELLED
+}
+
+enum LabAbnormalFlag {
+  NORMAL
+  LOW
+  HIGH
+  CRITICAL_LOW
+  CRITICAL_HIGH
+  ABNORMAL
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -207,6 +233,9 @@ model Organization {
   superbillDiagnoses    SuperbillDiagnosis[]
   superbillLineItems    SuperbillLineItem[]
   billingTransactions   BillingTransaction[]
+  labOrders             LabOrder[]
+  labOrderTests         LabOrderTest[]
+  labResultItems        LabResultItem[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -236,6 +265,7 @@ model ClinicLocation {
   appointments  Appointment[]
   scheduleRules ProviderScheduleRule[]
   superbills    Superbill[]
+  labOrders     LabOrder[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -285,6 +315,10 @@ model User {
   superbillsProvided   Superbill[]              @relation("SuperbillProvider")
   superbillsCreated    Superbill[]              @relation("SuperbillCreatedBy")
   billingTransactions  BillingTransaction[]     @relation("BillingTransactionRecordedBy")
+  labOrdersOrdered     LabOrder[]               @relation("LabOrderOrderingProvider")
+  labOrdersReviewed    LabOrder[]               @relation("LabOrderReviewedBy")
+  labOrdersCreated     LabOrder[]               @relation("LabOrderCreatedBy")
+  labResultsRecorded   LabResultItem[]          @relation("LabResultRecordedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -408,6 +442,7 @@ model AuditLog {
 
 /// Per-organization counter for human-readable numbers: key "MRN" for patients,
 /// "CLM" for claims (the first claim inserts 1001, so it is CLM-001001).
+/// "LAB" for lab orders (also from 1001, so the first is LAB-001001).
 /// The next MRN is taken with INSERT ... ON CONFLICT DO UPDATE ... RETURNING
 /// in the same transaction as the patient insert. A rollback also rolls back
 /// the counter, so MRNs have no gaps or duplicates.
@@ -498,6 +533,7 @@ model Patient {
   encounters      Encounter[]
   appointments    Appointment[]
   superbills      Superbill[]
+  labOrders       LabOrder[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -732,6 +768,7 @@ model Encounter {
   appointment  Appointment?
   /// At most one live claim; voided and deleted ones stay as history.
   superbills   Superbill[]
+  labOrders    LabOrder[]
 
   @@unique([organizationId, id])
   /// Target for Appointment's link, so a note and its appointment share a patient.
@@ -1075,4 +1112,145 @@ model BillingTransaction {
   @@unique([organizationId, superbillId, reversesTransactionId])
   @@index([organizationId, superbillId, createdAt])
   @@index([organizationId, transactionDate])
+}
+
+// ─────────────────────────────────────────────
+// 9. Lab orders & results
+// ─────────────────────────────────────────────
+// CHECKs, partial unique indexes and the triggers that protect ordered tests,
+// results and reviews live in the migration SQL. Hard DELETE/TRUNCATE is
+// blocked on all three tables.
+
+/// Lab requisition header. Always created as DRAFT.
+model LabOrder {
+  id                 String  @id @default(uuid(7)) @db.Uuid
+  organizationId     String  @db.Uuid
+  /// e.g. "LAB-001001", from OrganizationSequence key "LAB". Never reused.
+  orderNumber        String  @db.VarChar(20)
+  /// Never changes after creation, even on a draft.
+  patientId          String  @db.Uuid
+  /// The visit where this was ordered. Null for orders between visits.
+  encounterId        String? @db.Uuid
+  orderingProviderId String  @db.Uuid
+  locationId         String  @db.Uuid
+
+  // Lab routing & priority
+  /// e.g. "Quest Diagnostics", "Labcorp", "In-House Point of Care".
+  performingLabName String           @db.VarChar(200)
+  priority          LabOrderPriority @default(ROUTINE)
+  clinicalNotes     String?          @db.VarChar(1000)
+
+  // Status lifecycle
+  status             LabOrderStatus @default(DRAFT)
+  /// Null on a draft, required once ordered.
+  orderedAt          DateTime?      @db.Timestamptz(6)
+  /// Required while status = SPECIMEN_COLLECTED. Can stay null when an outside
+  /// lab draws the specimen and does not report the time.
+  collectedAt        DateTime?      @db.Timestamptz(6)
+  /// Only when status = CANCELLED.
+  cancellationReason String?        @db.VarChar(500)
+
+  // Clinical review sign-off. Set only while status = REVIEWED.
+  reviewedAt       DateTime? @db.Timestamptz(6)
+  reviewedByUserId String?   @db.Uuid
+  reviewNotes      String?   @db.VarChar(1000)
+
+  /// Who entered the order (can differ from the ordering provider).
+  createdByUserId String    @db.Uuid
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  /// Drafts only. Once ordered, use CANCELLED.
+  deletedAt       DateTime? @db.Timestamptz(6)
+
+  organization     Organization    @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient          Patient         @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the visit must belong to the same patient.
+  encounter        Encounter?      @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  orderingProvider User            @relation("LabOrderOrderingProvider", fields: [organizationId, orderingProviderId], references: [organizationId, id], onDelete: Restrict)
+  location         ClinicLocation  @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  reviewedBy       User?           @relation("LabOrderReviewedBy", fields: [organizationId, reviewedByUserId], references: [organizationId, id], onDelete: Restrict)
+  createdBy        User            @relation("LabOrderCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  tests            LabOrderTest[]
+  results          LabResultItem[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, orderNumber])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, orderingProviderId, status, createdAt(sort: Desc)])
+  @@index([organizationId, locationId, createdAt(sort: Desc)])
+}
+
+/// One ordered panel or test. Added and removed only while the order is DRAFT.
+model LabOrderTest {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  labOrderId     String    @db.Uuid
+  /// LOINC or the lab's own order code, e.g. "24331-1".
+  testCode       String    @db.VarChar(20)
+  /// 5 characters, e.g. "80061".
+  cptCode        String?   @db.VarChar(5)
+  /// e.g. "Lipid Panel", "Hemoglobin A1c".
+  testName       String    @db.VarChar(200)
+  /// Medical necessity, comma-separated ICD-10-CM, e.g. "E78.5, E11.9".
+  icd10Codes     String    @db.VarChar(100)
+  /// e.g. "Serum", "Whole Blood".
+  specimenType   String?   @db.VarChar(100)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  labOrder     LabOrder        @relation(fields: [organizationId, labOrderId], references: [organizationId, id], onDelete: Restrict)
+  results      LabResultItem[]
+
+  @@unique([organizationId, id])
+  /// Target for LabResultItem's link, so a result and its test share an order.
+  @@unique([organizationId, labOrderId, id])
+}
+
+/// One resulted analyte. Values are never overwritten: a correction is a new
+/// row that points to the one it replaces.
+model LabResultItem {
+  id               String          @id @default(uuid(7)) @db.Uuid
+  organizationId   String          @db.Uuid
+  labOrderId       String          @db.Uuid
+  /// The ordered panel this belongs to. Null for unrequested or reflex results.
+  labOrderTestId   String?         @db.Uuid
+  /// e.g. "Triglycerides", "LDL Cholesterol".
+  analyteName      String          @db.VarChar(200)
+  /// e.g. "4548-4".
+  loincCode        String?         @db.VarChar(10)
+  /// As reported: "285", "<0.01", "Negative".
+  resultValue      String          @db.VarChar(100)
+  /// e.g. "mg/dL", "%".
+  unit             String?         @db.VarChar(50)
+  /// As reported, e.g. "< 150 mg/dL".
+  referenceRange   String?         @db.VarChar(100)
+  /// No default, so a result is never marked NORMAL by accident.
+  abnormalFlag     LabAbnormalFlag
+  /// When the lab reported it (can differ from createdAt).
+  resultedAt       DateTime        @db.Timestamptz(6)
+  notes            String?         @db.VarChar(500)
+  /// Set when this row corrects an earlier result on the same order.
+  replacesResultId String?         @db.Uuid
+  recordedByUserId String          @db.Uuid
+  createdAt        DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime        @updatedAt @db.Timestamptz(6)
+  /// Entered in error, and only before the order is reviewed.
+  deletedAt        DateTime?       @db.Timestamptz(6)
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  labOrder     LabOrder        @relation(fields: [organizationId, labOrderId], references: [organizationId, id], onDelete: Restrict)
+  /// These two include labOrderId, so both must be on the same order.
+  labOrderTest LabOrderTest?   @relation(fields: [organizationId, labOrderId, labOrderTestId], references: [organizationId, labOrderId, id], onDelete: Restrict)
+  replaces     LabResultItem?  @relation("LabResultCorrection", fields: [organizationId, labOrderId, replacesResultId], references: [organizationId, labOrderId, id], onDelete: Restrict)
+  /// At most one live correction (partial unique index).
+  replacedBy   LabResultItem[] @relation("LabResultCorrection")
+  recordedBy   User            @relation("LabResultRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, labOrderId, id])
+  @@index([organizationId, labOrderId, labOrderTestId])
 }

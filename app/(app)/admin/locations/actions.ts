@@ -6,7 +6,7 @@ import { revalidatePath } from "next/cache";
 import { ForbiddenError } from "@/src/lib/auth";
 import type { Session } from "@/src/lib/auth";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
-import { parseHours, parseLocation, parseNewShift, parseShift } from "@/src/lib/location-input";
+import { parseHours, parseLocation, parseNewShift, parseRoom, parseShift } from "@/src/lib/location-input";
 import {
   addShifts,
   createLocation,
@@ -15,6 +15,7 @@ import {
   updateLocation,
   updateShift,
 } from "@/src/lib/locations";
+import { addRoom, setRoomActive } from "@/src/lib/rooms";
 import { getStaffAdminSession } from "@/src/lib/staff";
 
 const NO_MANAGE = "You don't have permission to manage locations.";
@@ -106,5 +107,27 @@ export async function removeShiftAction(
   return withAdmin(async (session) => {
     await updateShift(session, locationId, shiftId, expectedUpdatedAt, null);
     return { ok: true, data: null, notice: "Provider shift removed." };
+  });
+}
+
+export async function addRoomAction(locationId: string, formData: FormData): Promise<ActionResult<null>> {
+  return withAdmin(async (session) => {
+    const parsed = parseRoom(formData);
+    if (!parsed.ok) return invalid(parsed.errors);
+    await addRoom(session, locationId, parsed.input);
+    return { ok: true, data: null, notice: `${parsed.input.name} added.` };
+  });
+}
+
+export async function setRoomActiveAction(
+  locationId: string,
+  roomId: string,
+  expectedUpdatedAt: string,
+  isActive: boolean,
+): Promise<ActionResult<null>> {
+  return withAdmin(async (session) => {
+    if (typeof isActive !== "boolean") return invalid({ form: "Unknown room status." });
+    await setRoomActive(session, locationId, roomId, expectedUpdatedAt, isActive);
+    return { ok: true, data: null, notice: isActive ? "Room activated." : "Room deactivated." };
   });
 }

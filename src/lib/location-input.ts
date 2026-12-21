@@ -1,6 +1,6 @@
 // Checks the location, operating hours and shift forms before they reach the
 // database. The rules mirror the CHECK constraints in the migrations.
-import { LocationType } from "@/app/generated/prisma/enums";
+import { LocationType, RoomType } from "@/app/generated/prisma/enums";
 import { asUuid, line } from "./appointment-input";
 import type { ClinicalErrors } from "./clinical-format";
 import type { Parsed } from "./clinical-input";
@@ -133,4 +133,14 @@ export function parseShift(formData: FormData): Parsed<ShiftInput> {
   if (dayOfWeek === null) errors.dayOfWeek = "Choose a day.";
   const times = checkShiftTimes(formData, errors);
   return dayOfWeek !== null && isClean(errors) ? { ok: true, input: { dayOfWeek, ...times } } : { ok: false, errors };
+}
+
+export function parseRoom(formData: FormData): Parsed<{ name: string; roomType: RoomType }> {
+  const errors: ClinicalErrors = {};
+  const name = line(formData.get("name"));
+  if (!name) errors.name = "Room name is required.";
+  else if (name.length > 50) errors.name = "Room name must be 50 characters or fewer.";
+  const roomType = Object.values(RoomType).find((value) => value === formData.get("roomType"));
+  if (!roomType) errors.roomType = "Choose a room type.";
+  return name && roomType && isClean(errors) ? { ok: true, input: { name, roomType } } : { ok: false, errors };
 }

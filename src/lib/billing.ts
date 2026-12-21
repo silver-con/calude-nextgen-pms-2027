@@ -22,6 +22,7 @@ import type { ClaimDraftInput, ClaimsQuery, TransactionInput } from "./billing-i
 import { audit, ClinicalInputError, diff } from "./clinical";
 import { localDateTimeIn } from "./clinical-input";
 import { procedureTag } from "./encounter-format";
+import { PAYMENT_METHOD_LABELS, PAYMENT_TYPE_LABELS } from "./payment-format";
 import { toIsoDate } from "./patient-format";
 import { VIEW_PATIENTS } from "./patients";
 import { type DbClient, prisma } from "./prisma";
@@ -522,6 +523,7 @@ export async function generateSuperbill(session: Session, encounterId: string): 
       before: null,
       after: { ...header, status: "DRAFT", diagnoses, lineItems: lines },
     });
+    await applyVisitPayments(tx, session, { encounterId: visit.id, patientId: visit.patientId, superbillId: id });
     return id;
   });
 }
@@ -631,8 +633,75 @@ export async function changeClaimStatus(
   });
 }
 
+/** Posts one paid front-desk payment to a claim, in full, as a patient payment. */
+export async function postFrontDeskPayment(tx: Tx, session: Session, superbillId: string, paymentId: string) {
+  const { organizationId } = session;
+  await tx.$queryRaw`
+    SELECT "id" FROM "Superbill"
+    WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${superbillId}::uuid
+    FOR UPDATE`;
+  const current = await loadClaimRow(tx, organizationId, superbillId);
+  if (!current || current.status === "VOID") throw new ClinicalInputError(NOT_FOUND);
+  const payment = await tx.frontDeskPayment.findFirstOrThrow({
+    where: { organizationId, id: paymentId, patientId: current.patient.id, status: "PAID", superbillId: null },
+  });
+  const entry: TransactionInput = {
+    type: "PAYMENT",
+    source: "PATIENT",
+    amountCents: payment.amountCents,
+    transactionDate: new Date(`${localDateTimeIn(timeZoneOf(current), payment.paidAt!).slice(0, 10)}T00:00:00Z`),
+    referenceNumber: payment.externalReference?.slice(0, 100) ?? null,
+    notes: `${PAYMENT_TYPE_LABELS[payment.paymentType]} (${PAYMENT_METHOD_LABELS[payment.paymentMethod]}), taken by the front desk`,
+  };
+  await addEntry(tx, session, current, entry, null, paymentId);
+  await audit(tx, session, "UPDATE", "FrontDeskPayment", paymentId, {
+    before: { superbillId: null },
+    after: { superbillId },
+  });
+  const saved = await loadClaimRow(tx, organizationId, superbillId);
+  if (!saved) throw new ClinicalInputError(NOT_FOUND);
+  await audit(tx, session, "UPDATE", RESOURCE, superbillId, diff(snapshot(current), snapshot(saved)).changes);
+}
+
+/**
+ * Credits a new claim with the visit's own paid payments and any not tied to a
+ * visit. A payment for another visit waits for that visit's claim. A payment
+ * on an older balance comes back only to a replacement for the claim it paid.
+ */
+async function applyVisitPayments(
+  tx: Tx,
+  session: Session,
+  { encounterId, patientId, superbillId }: { encounterId: string; patientId: string; superbillId: string },
+) {
+  const { organizationId } = session;
+  const payments = await tx.frontDeskPayment.findMany({
+    where: {
+      organizationId,
+      patientId,
+      status: "PAID",
+      superbillId: null,
+      deletedAt: null,
+      OR: [
+        { appointmentId: null },
+        { paymentType: { not: "PREVIOUS_BALANCE" }, appointment: { encounterId } },
+        { paymentType: "PREVIOUS_BALANCE", billingTransactions: { some: { superbill: { encounterId } } } },
+      ],
+    },
+    orderBy: [{ paidAt: "asc" }, { id: "asc" }],
+    select: { id: true },
+  });
+  for (const { id } of payments) await postFrontDeskPayment(tx, session, superbillId, id);
+}
+
 /** Adds one ledger row and moves the claim's status when the new balance calls for it. */
-async function addEntry(tx: Tx, session: Session, current: ClaimRow, input: TransactionInput, reversesTransactionId: string | null) {
+async function addEntry(
+  tx: Tx,
+  session: Session,
+  current: ClaimRow,
+  input: TransactionInput,
+  reversesTransactionId: string | null,
+  frontDeskPaymentId: string | null = null,
+) {
   const { organizationId } = session;
   const isReversal = reversesTransactionId !== null;
   const entry = { ...input, isReversal };
@@ -647,7 +716,7 @@ async function addEntry(tx: Tx, session: Session, current: ClaimRow, input: Tran
   const setStatus = () => tx.superbill.update({ where: claimKey(organizationId, current.id), data: { status } });
   // PAID needs a balance of 0 or less, so a claim leaves PAID before the entry and becomes PAID after it.
   if (status !== current.status && status !== "PAID") await setStatus();
-  const data = { ...input, superbillId: current.id, reversesTransactionId };
+  const data = { ...input, superbillId: current.id, reversesTransactionId, frontDeskPaymentId };
   const { id } = await tx.billingTransaction.create({
     data: { ...data, organizationId, recordedByUserId: session.userId },
     select: { id: true },
@@ -699,5 +768,12 @@ export async function reverseTransaction(
       { type, source, amountCents, referenceNumber, transactionDate: today, notes: reason },
       original.id,
     );
+    // The database takes the payment off this claim, so a replacement claim can use it.
+    if (original.frontDeskPaymentId) {
+      await audit(tx, session, "UPDATE", "FrontDeskPayment", original.frontDeskPaymentId, {
+        before: { superbillId: id },
+        after: { superbillId: null },
+      });
+    }
   });
 }

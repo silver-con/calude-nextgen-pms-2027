@@ -94,3 +94,16 @@ export async function recordPlatformAuditLog(
     data: { ...event, organizationId: clinicId, actorUserId: null, actorRole: session.roleName, ipAddress, userAgent },
   });
 }
+
+/**
+ * Records a change made by the system itself, such as a payment webhook. There
+ * is no signed-in user, so `actorRole` says what made the change.
+ */
+export async function recordSystemAuditLog(
+  event: AuditEvent,
+  { db, organizationId, actorRole }: { db: DbClient; organizationId: string; actorRole: string },
+) {
+  await db.auditLog.create({
+    data: { ...event, organizationId, actorUserId: null, actorRole, ...(await getRequestInfo()) },
+  });
+}

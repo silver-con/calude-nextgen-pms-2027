@@ -7,7 +7,10 @@ import {
   DURATIONS,
   editMode,
   formatTime,
+  type LocationOption,
   type PatientChoice,
+  ROOMED,
+  type RoomOption,
   type SavedDay,
   type ScheduleQuery,
   type WeeklyShift,
@@ -26,7 +29,7 @@ const FIELDS = [
   "time",
   "durationMinutes",
   "visitType",
-  "roomNumber",
+  "roomId",
   "reasonForVisit",
 ] as const;
 type FieldName = (typeof FIELDS)[number];
@@ -39,7 +42,7 @@ const toFormData = (values: DrawerValues, patientId = "") => {
   return formData;
 };
 
-const withCurrent = (options: Option[], current?: Option) =>
+const withCurrent = <T extends Option>(options: T[], current?: T) =>
   current && !options.some(({ id }) => id === current.id) ? [...options, current] : options;
 
 /** Books an appointment, or edits `appointment` when given. */
@@ -50,6 +53,7 @@ export function AppointmentDrawer({
   providers,
   locations,
   shifts,
+  rooms,
   onSaved,
   onClose,
 }: {
@@ -57,8 +61,10 @@ export function AppointmentDrawer({
   defaults: DrawerValues;
   query: ScheduleQuery;
   providers: Option[];
-  locations: Option[];
+  locations: LocationOption[];
   shifts: WeeklyShift[];
+  /** Active rooms at every location this user may use. */
+  rooms: RoomOption[];
   onSaved: (data: SavedDay, notice?: string) => void;
   onClose: () => void;
 }) {
@@ -117,11 +123,23 @@ export function AppointmentDrawer({
     name,
     error: errors[name],
     value: values[name],
-    onChange: (value: string) => setValues((old) => ({ ...old, [name]: value })),
+    onChange: (value: string) =>
+      // Rooms belong to one location.
+      setValues((old) => ({ ...old, ...(name === "locationId" ? { roomId: "" } : {}), [name]: value })),
   });
   const providerOptions = withCurrent(providers, appointment?.provider);
   const locationOptions = withCurrent(locations, appointment?.location);
   const durations = [...new Set([...DURATIONS, Number(defaults.durationMinutes)])].sort((a, b) => a - b);
+  const isTelehealth =
+    values.visitType === "TELEHEALTH" || locationOptions.some(({ id, isTelehealth }) => id === values.locationId && isTelehealth);
+  const roomOptions = rooms
+    .filter(({ locationId }) => locationId === values.locationId)
+    .map(({ id, name }): [string, string] => [id, name]);
+  // A room turned off since stays visible until another one is chosen.
+  const { roomId, roomNumber } = appointment ?? { roomId: null, roomNumber: null };
+  if (roomId && values.locationId === appointment?.location.id && !roomOptions.some(([id]) => id === roomId)) {
+    roomOptions.push([roomId, `${roomNumber} (inactive)`]);
+  }
   const title = !appointment ? "Book appointment" : mode === "reschedule" ? "Reschedule appointment" : "Edit visit";
 
   return (
@@ -196,7 +214,22 @@ export function AppointmentDrawer({
               />
             </>
           )}
-          <InputField label="Room #" placeholder="e.g. Exam 1" maxLength={50} {...field("roomNumber")} />
+          {isTelehealth ? (
+            <p className="text-xs text-slate-600">
+              Telehealth visits don&apos;t use a room.
+              {!appointment && " This one starts as Pending Eligibility."}
+            </p>
+          ) : (
+            <SelectField
+              label={appointment && ROOMED.includes(appointment.status) ? "Room" : "Planned room"}
+              required={false}
+              placeholder={
+                roomNumber && !roomId ? `${roomNumber} (typed earlier)` : "None. The room is chosen when the patient is roomed."
+              }
+              options={roomOptions}
+              {...field("roomId")}
+            />
+          )}
           <InputField label="Reason for visit" required maxLength={500} {...field("reasonForVisit")} />
           <div role="status">
             {warnings.length > 0 && (
@@ -287,9 +320,9 @@ function InputField({
 }
 
 function SelectField({ options, placeholder, ...props }: FieldProps & { options: [string, string][]; placeholder?: string }) {
-  const { name, value, error, onChange } = props;
+  const { name, value, error, onChange, required = true } = props;
   return (
-    <Labelled {...props} required>
+    <Labelled {...props} required={required}>
       <select {...describe(name, error)} value={value} onChange={(event) => onChange(event.target.value)}>
         {placeholder !== undefined && <option value="">{placeholder}</option>}
         {options.map(([id, text]) => (

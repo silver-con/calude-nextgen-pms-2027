@@ -3,11 +3,19 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useLayoutEffect, useState, useTransition } from "react";
-import { changeStatusAction, openOrStartNoteAction } from "@/app/(app)/schedule/actions";
+import {
+  changeRoomAction,
+  changeStatusAction,
+  openOrStartNoteAction,
+  simulatePaymentAction,
+  verifyEligibilityAction,
+  withdrawLinkAction,
+} from "@/app/(app)/schedule/actions";
 import {
   type AppointmentItem,
   formatLocalTime,
   formatLongDate,
+  type LocationOption,
   type SavedDay,
   type ScheduleAccess,
   type ScheduleDay,
@@ -15,14 +23,15 @@ import {
   type ScheduleQuery,
   type StatusChange,
 } from "@/src/lib/appointment-format";
-import { formatIsoDate } from "@/src/lib/clinical-format";
+import { type ActionResult, formatIsoDate } from "@/src/lib/clinical-format";
 import type { Option } from "@/src/lib/encounter-format";
 import { AppointmentCard } from "./appointment-card";
 import { AppointmentDrawer, type DrawerValues } from "./appointment-drawer";
 import { CancelDialog } from "./cancel-dialog";
+import { PaymentDrawer } from "./payment-drawer";
 import { ScheduleControls } from "./schedule-controls";
 
-type Open = { kind: "book" } | { kind: "edit" | "cancel"; appointment: AppointmentItem } | null;
+type Open = { kind: "book" } | { kind: "edit" | "cancel" | "collect"; appointment: AppointmentItem } | null;
 
 /** The day's list. Saves update it in place, so they never record another VIEW. */
 export function ScheduleWorkspace({
@@ -41,7 +50,7 @@ export function ScheduleWorkspace({
   access: ScheduleAccess;
   currentUserId: string;
   providers: Option[];
-  locations: Option[];
+  locations: LocationOption[];
   /** Set for staff limited to certain locations; `locations` then holds only theirs. */
   limitedTo: { defaultLocationId: string } | null;
 }) {
@@ -61,18 +70,22 @@ export function ScheduleWorkspace({
     setNotice(text ? { text, otherDay: savedDate === fresh.date ? null : savedDate } : null);
   }
 
-  function changeStatus({ id, updatedAt }: AppointmentItem, change: StatusChange, reason?: string) {
+  /** Runs a one-click change and shows its error on the appointment's card. */
+  function save(id: string, action: () => Promise<ActionResult<SavedDay>>) {
     setOpen(null);
     startTransition(async () => {
       try {
-        const result = await changeStatusAction(query, id, updatedAt, change, reason);
-        if (result.ok) saved(result.data);
+        const result = await action();
+        if (result.ok) saved(result.data, result.notice);
         else setError({ id, text: result.errors.form });
       } catch {
         setError({ id, text: "Couldn't reach the server. Check your connection and try again." });
       }
     });
   }
+
+  const changeStatus = ({ id, updatedAt }: AppointmentItem, change: StatusChange, reason?: string, roomId?: string) =>
+    save(id, () => changeStatusAction(query, id, updatedAt, change, reason, roomId));
 
   function startNote({ id }: AppointmentItem) {
     startTransition(async () => {
@@ -89,7 +102,7 @@ export function ScheduleWorkspace({
   }
 
   const count = day.appointments.length;
-  const openLocations = locations.map(({ id, name }) => ({ id, name }));
+  const openLocations = locations.map(({ id, name, isTelehealth }) => ({ id, name, isTelehealth }));
   const pick = (options: Option[], ids: string[]) =>
     ids.find((id) => options.some((option) => option.id === id)) ?? (options.length === 1 ? options[0].id : "");
   // Suggests the filtered provider, or whoever has hours that day (the user first).
@@ -102,7 +115,7 @@ export function ScheduleWorkspace({
     time: "",
     durationMinutes: "20",
     visitType: "",
-    roomNumber: "",
+    roomId: "",
     reasonForVisit: "",
   };
 
@@ -124,7 +137,18 @@ export function ScheduleWorkspace({
 
       {!access.canManage && (
         <p className="mb-4 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
-          <span className="font-semibold text-slate-800">View only.</span> Booking and check-in need the{" "}
+          {access.canRoom || access.canCollect ? (
+            <>
+              <span className="font-semibold text-slate-800">Limited access.</span> You can{" "}
+              {[access.canRoom && "room patients and check telehealth eligibility", access.canCollect && "take payments"]
+                .filter(Boolean)
+                .join(", and ")}
+              .
+            </>
+          ) : (
+            <span className="font-semibold text-slate-800">View only.</span>
+          )}{" "}
+          Booking and check-in need the{" "}
           <code className="rounded bg-slate-100 px-1">schedule.manage</code> permission.
         </p>
       )}
@@ -177,7 +201,19 @@ export function ScheduleWorkspace({
                 access={access}
                 busy={pending}
                 error={error?.id === appointment.id ? error.text : null}
-                onChange={(change) => changeStatus(appointment, change)}
+                onChange={(change, roomId) => changeStatus(appointment, change, undefined, roomId)}
+                onChangeRoom={(roomId) =>
+                  save(appointment.id, () => changeRoomAction(query, appointment.id, appointment.updatedAt, roomId))
+                }
+                onVerify={(formData) =>
+                  verifyEligibilityAction(query, appointment.id, appointment.updatedAt, formData)
+                }
+                onVerified={saved}
+                onCollect={() => setOpen({ kind: "collect", appointment })}
+                onWithdraw={() =>
+                  save(appointment.id, () => withdrawLinkAction(query, appointment.id, appointment.updatedAt))
+                }
+                onSimulate={() => save(appointment.id, () => simulatePaymentAction(query, appointment.id))}
                 onEdit={() => setOpen({ kind: "edit", appointment })}
                 onCancel={() => setOpen({ kind: "cancel", appointment })}
                 onStartNote={() => startNote(appointment)}
@@ -194,6 +230,14 @@ export function ScheduleWorkspace({
           onClose={() => setOpen(null)}
         />
       )}
+      {open?.kind === "collect" && (
+        <PaymentDrawer
+          appointment={open.appointment}
+          query={query}
+          onSaved={saved}
+          onClose={() => setOpen(null)}
+        />
+      )}
       {(open?.kind === "book" || open?.kind === "edit") && (
         <AppointmentDrawer
           appointment={open.kind === "edit" ? open.appointment : null}
@@ -202,6 +246,7 @@ export function ScheduleWorkspace({
           providers={providers}
           locations={openLocations}
           shifts={day.shifts}
+          rooms={day.rooms}
           onSaved={saved}
           onClose={() => setOpen(null)}
         />
@@ -217,6 +262,6 @@ const editValues = (appointment: AppointmentItem): DrawerValues => ({
   time: appointment.time,
   durationMinutes: String(appointment.durationMinutes),
   visitType: appointment.visitType,
-  roomNumber: appointment.roomNumber ?? "",
+  roomId: appointment.roomId ?? "",
   reasonForVisit: appointment.reasonForVisit,
 });

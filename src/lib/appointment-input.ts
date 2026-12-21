@@ -17,7 +17,7 @@ export type SlotInput = {
   time: string;
   durationMinutes: number;
 };
-export type DetailsInput = { roomNumber: string | null; reasonForVisit: string };
+export type DetailsInput = { roomId: string | null; reasonForVisit: string };
 export type RescheduleInput = SlotInput & DetailsInput & { visitType: VisitType };
 export type BookingInput = RescheduleInput & { patientId: string };
 
@@ -67,12 +67,13 @@ function checkSlot(formData: FormData, errors: ClinicalErrors): SlotInput | null
 export const parseSlot = (formData: FormData) => checkSlot(formData, {});
 
 function checkDetails(formData: FormData, errors: ClinicalErrors): DetailsInput {
-  const roomNumber = line(formData.get("roomNumber"));
-  if (roomNumber && roomNumber.length > 50) errors.roomNumber = "Room must be 50 characters or fewer.";
+  const room = formData.get("roomId");
+  const roomId = asUuid(room);
+  if (room && !roomId) errors.roomId = "Choose a room from the list.";
   const reasonForVisit = line(formData.get("reasonForVisit"));
   if (!reasonForVisit) errors.reasonForVisit = "Reason for visit is required.";
   else if (reasonForVisit.length > 500) errors.reasonForVisit = "Reason for visit must be 500 characters or fewer.";
-  return { roomNumber, reasonForVisit: reasonForVisit ?? "" };
+  return { roomId, reasonForVisit: reasonForVisit ?? "" };
 }
 
 const isClean = (errors: ClinicalErrors) => Object.keys(errors).length === 0;

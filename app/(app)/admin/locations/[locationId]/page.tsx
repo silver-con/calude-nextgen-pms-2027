@@ -5,10 +5,12 @@ import { Suspense } from "react";
 import { HoursEditor } from "@/src/components/locations/hours-editor";
 import { EditLocationForm } from "@/src/components/locations/location-form";
 import { ProviderShifts } from "@/src/components/locations/provider-shifts";
+import { RoomsCard } from "@/src/components/locations/rooms-card";
 import { NoAccess } from "@/src/components/no-access";
 import { LOCATION_TYPE_LABELS, timeZoneLabel } from "@/src/lib/location-format";
 import { getLocationDetail } from "@/src/lib/locations";
 import { getOrganizationTimezone, listProviders } from "@/src/lib/patients";
+import { listRooms } from "@/src/lib/rooms";
 import { getStaffAdminSession, MANAGE_USERS } from "@/src/lib/staff";
 
 export const metadata: Metadata = { title: "Edit location | NextGen PMS" };
@@ -44,6 +46,8 @@ async function LocationDetails({ params }: Pick<PageProps<"/admin/locations/[loc
     getOrganizationTimezone(organizationId),
   ]);
   if (!location) notFound();
+  // Telehealth visits never use a room.
+  const rooms = location.type === "PHYSICAL" ? await listRooms(organizationId, location.id) : null;
 
   return (
     <>
@@ -55,6 +59,7 @@ async function LocationDetails({ params }: Pick<PageProps<"/admin/locations/[loc
       <div className="space-y-5">
         <EditLocationForm location={location} defaultTimeZone={defaultTimeZone} />
         <HoursEditor location={location} />
+        {rooms && <RoomsCard locationId={location.id} isOpen={location.isActive} rooms={rooms} />}
         <ProviderShifts location={location} providers={providers} />
       </div>
     </>

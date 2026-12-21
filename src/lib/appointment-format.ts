@@ -1,6 +1,6 @@
 // Labels, pill colors, status steps and plain data shapes for the schedule.
 // Safe to import from client components: no database access here.
-import type { AppointmentStatus, VisitType } from "@/app/generated/prisma/enums";
+import type { AppointmentStatus, RoomType, VisitType } from "@/app/generated/prisma/enums";
 import type { Option } from "./encounter-format";
 
 export const STATUS_LABELS: Record<AppointmentStatus, string> = {
@@ -23,14 +23,14 @@ export const STATUS_CLASS: Record<AppointmentStatus, string> = {
   PENDING_ELIGIBILITY: "bg-yellow-100 text-yellow-900",
   AWAITING_PAYMENT: "bg-orange-100 text-orange-900",
   SCHEDULED: "bg-slate-200 text-slate-800",
-  CONFIRMED: "bg-blue-100 text-blue-800",
+  CONFIRMED: "bg-green-100 text-green-800",
   CHECKED_IN: "bg-teal-100 text-teal-900",
   IN_ROOM: "bg-violet-100 text-violet-800",
   READY_FOR_PROVIDER: "bg-indigo-100 text-indigo-800",
   WITH_PROVIDER: "bg-amber-100 text-amber-900",
   NEEDS_PROCEDURE: "bg-fuchsia-100 text-fuchsia-900",
   PROCEDURE_DONE: "bg-cyan-100 text-cyan-900",
-  COMPLETED: "bg-emerald-100 text-emerald-800",
+  COMPLETED: "bg-emerald-700 text-white",
   NO_SHOW: "bg-red-100 text-red-800",
   CANCELLED: "bg-slate-100 text-slate-500 line-through",
 };
@@ -40,12 +40,8 @@ export const DURATIONS = [15, 20, 30, 45, 60];
 
 // ─── Status steps ───────────────────────────────────────────
 
-/**
- * The one-click front-desk flow: where each status goes next, and the button's
- * label. The nurse and telehealth pre-visit statuses get their steps with
- * their own screens; here they can only be undone or closed.
- */
-export const NEXT_STEP: Partial<Record<AppointmentStatus, { to: AppointmentStatus; label: string }>> = {
+type Step = { to: AppointmentStatus; label: string };
+const NEXT_STEP: Partial<Record<AppointmentStatus, Step>> = {
   SCHEDULED: { to: "CONFIRMED", label: "Confirm" },
   CONFIRMED: { to: "CHECKED_IN", label: "Check In" },
   CHECKED_IN: { to: "IN_ROOM", label: "Room" },
@@ -53,24 +49,43 @@ export const NEXT_STEP: Partial<Record<AppointmentStatus, { to: AppointmentStatu
   WITH_PROVIDER: { to: "COMPLETED", label: "Complete" },
 };
 
-/** One step back. A cancelled visit returns to Checked In if the patient had arrived. */
-export function previousStatus(status: AppointmentStatus, wasCheckedIn: boolean): AppointmentStatus | null {
+/**
+ * The one-click flow: where a visit goes next, and the button's label. The
+ * nurse statuses get their steps with their own screens. Telehealth visits are
+ * confirmed by the eligibility step or a paid link, and skip the room.
+ */
+export function nextStep(status: AppointmentStatus, isTelehealth: boolean): Step | null {
+  if (isTelehealth && status === "SCHEDULED") return null;
+  if (isTelehealth && status === "CHECKED_IN") return { to: "WITH_PROVIDER", label: "With Provider" };
+  return NEXT_STEP[status] ?? null;
+}
+
+/**
+ * One step back. A cancelled visit returns to Checked In if the patient had
+ * arrived. An unpaid link is withdrawn instead of undone, so Awaiting Payment
+ * has no step back here.
+ */
+export function previousStatus(
+  status: AppointmentStatus,
+  wasCheckedIn: boolean,
+  isTelehealth: boolean,
+): AppointmentStatus | null {
+  const start = isTelehealth ? "PENDING_ELIGIBILITY" : "SCHEDULED";
   switch (status) {
     case "SCHEDULED":
     case "PENDING_ELIGIBILITY":
-      return null;
     case "AWAITING_PAYMENT":
-      return "PENDING_ELIGIBILITY";
+      return null;
     case "CONFIRMED":
     case "NO_SHOW":
-      return "SCHEDULED";
+      return start;
     case "CHECKED_IN":
       return "CONFIRMED";
     case "IN_ROOM":
       return "CHECKED_IN";
     case "READY_FOR_PROVIDER":
     case "WITH_PROVIDER":
-      return "IN_ROOM";
+      return isTelehealth ? "CHECKED_IN" : "IN_ROOM";
     case "NEEDS_PROCEDURE":
       return "WITH_PROVIDER";
     case "PROCEDURE_DONE":
@@ -78,20 +93,34 @@ export function previousStatus(status: AppointmentStatus, wasCheckedIn: boolean)
     case "COMPLETED":
       return "WITH_PROVIDER";
     case "CANCELLED":
-      return wasCheckedIn ? "CHECKED_IN" : "SCHEDULED";
+      return wasCheckedIn ? "CHECKED_IN" : start;
   }
 }
+
+/** Moving a patient in or out of a room is also open to staff with rooming.manage. */
+export const isRoomingStep = (from: AppointmentStatus, to: AppointmentStatus) =>
+  (from === "CHECKED_IN" && to === "IN_ROOM") || (from === "IN_ROOM" && to === "CHECKED_IN");
+
+/** Telehealth visits still waiting for someone to check eligibility. */
+export const canVerifyEligibility = (status: AppointmentStatus, isTelehealth: boolean) =>
+  isTelehealth && (status === "PENDING_ELIGIBILITY" || status === "SCHEDULED");
+
+/** Telehealth visits pay by link instead. */
+export const canCollectFor = (status: AppointmentStatus, isTelehealth: boolean) =>
+  !isTelehealth && editMode(status) !== null;
 
 /** Telehealth visits only (database rule). */
 export const TELEHEALTH_PRE_VISIT: AppointmentStatus[] = ["PENDING_ELIGIBILITY", "AWAITING_PAYMENT"];
 const BEFORE_CHECK_IN: AppointmentStatus[] = [...TELEHEALTH_PRE_VISIT, "SCHEDULED", "CONFIRMED"];
-const ROOMED: AppointmentStatus[] = [
+/** The patient is in a room, or somewhere in the clinic with the room held. */
+export const ROOMED: AppointmentStatus[] = [
   "IN_ROOM",
   "READY_FOR_PROVIDER",
   "WITH_PROVIDER",
   "NEEDS_PROCEDURE",
   "PROCEDURE_DONE",
 ];
+export const CLOSED_STATUSES: AppointmentStatus[] = ["COMPLETED", "NO_SHOW", "CANCELLED"];
 const IN_CLINIC: AppointmentStatus[] = ["CHECKED_IN", ...ROOMED];
 /** In-clinic visits need a room in these (database rule). Telehealth visits never do. */
 export const needsRoom = (status: AppointmentStatus) => ROOMED.includes(status) || status === "COMPLETED";
@@ -116,6 +145,13 @@ export type StatusChange = "advance" | "undo" | "no-show" | "cancel";
 /** The day and filters on screen. Empty ids mean "all". */
 export type ScheduleQuery = { date: string; providerId: string; locationId: string };
 
+export type LocationOption = Option & { isTelehealth: boolean };
+export type RoomOption = { id: string; locationId: string; name: string };
+/** `occupiedBy` names the providers of the visits in the room right now. */
+export type RoomChoice = { id: string; name: string; roomType: RoomType; occupiedBy: string[] };
+/** `path` holds the secret token, so it is null for staff who may not share the link. */
+export type PaymentLink = { path: string | null; amountCents: number; expiresAt: string | null; isExpired: boolean };
+
 export type AppointmentItem = {
   id: string;
   startTime: string;
@@ -127,14 +163,21 @@ export type AppointmentItem = {
   durationMinutes: number;
   visitType: VisitType;
   reasonForVisit: string;
+  /** By visit type or by location (same rule as the database). */
+  isTelehealth: boolean;
+  roomId: string | null;
   roomNumber: string | null;
+  /** Everything paid for this visit so far. */
+  paidCents: number;
+  /** The unpaid telehealth payment link. */
+  paymentLink: PaymentLink | null;
   status: AppointmentStatus;
   checkedInAt: string | null;
   cancellationReason: string | null;
   updatedAt: string;
   patient: { id: string; name: string; mrn: string; age: string };
   provider: Option;
-  location: Option;
+  location: LocationOption;
   outsideHours: boolean;
   hasNote: boolean;
   /** The linked note, only when this user may open it. */
@@ -153,8 +196,14 @@ export type WeeklyShift = {
   end: string;
 };
 
-/** `shifts` is every provider's week at the locations this user may use. */
-export type ScheduleDay = { date: string; appointments: AppointmentItem[]; hours: HoursItem[]; shifts: WeeklyShift[] };
+/** `shifts` and `rooms` (active ones) cover all the locations this user may use. */
+export type ScheduleDay = {
+  date: string;
+  appointments: AppointmentItem[];
+  hours: HoursItem[];
+  shifts: WeeklyShift[];
+  rooms: RoomOption[];
+};
 
 /** Fresh data after a save. `savedDate` is the day the saved appointment is on. */
 export type SavedDay = { day: ScheduleDay; savedDate: string };
@@ -165,6 +214,14 @@ export type SlotWarnings = string[];
 
 export type ScheduleAccess = {
   canManage: boolean;
+  /** Room patients and check telehealth eligibility. */
+  canRoom: boolean;
+  /** Take front-desk payments. */
+  canCollect: boolean;
+  /** Copy and withdraw payment links. */
+  canShareLinks: boolean;
+  /** Development sign-in only. */
+  canSimulatePayment: boolean;
   canOpenChart: boolean;
   canViewNotes: boolean;
   canEditNotes: boolean;

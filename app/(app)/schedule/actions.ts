@@ -3,9 +3,11 @@
 // Schedule saves. Permissions are checked here and again inside each
 // transaction. Actions return the day's fresh data instead of re-rendering the
 // page, so a save never records an extra VIEW.
+import { headers } from "next/headers";
 import type {
   EditMode,
   PatientChoice,
+  RoomChoice,
   SavedDay,
   ScheduleAccess,
   ScheduleQuery,
@@ -23,8 +25,10 @@ import {
 } from "@/src/lib/appointment-input";
 import {
   bookAppointment,
+  changeRoom,
   changeStatus,
   checkSlot,
+  getRoomChoices,
   getScheduleAccess,
   openOrStartNote,
   reloadDay,
@@ -35,10 +39,24 @@ import {
 import { ForbiddenError, getCurrentSession, getEffectivePermissions, type Session } from "@/src/lib/auth";
 import { ClinicalInputError } from "@/src/lib/clinical";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
+import {
+  collectPayment,
+  getOpenBalances,
+  getSimulatedPayment,
+  verifyEligibility,
+  withdrawLink,
+} from "@/src/lib/front-desk-payments";
+import { formatCents } from "@/src/lib/billing-format";
 import { todayIn } from "@/src/lib/patient-format";
 import { findPatientChoices, getOrganizationTimezone } from "@/src/lib/patients";
+import type { OpenBalance } from "@/src/lib/payment-format";
+import { parseCollect, parseEligibility } from "@/src/lib/payment-input";
+import { getWebhookSecret, SIGNATURE_HEADER, signWebhook } from "@/src/lib/payment-webhook";
 
 const NO_MANAGE = "You don't have permission to change the schedule.";
+const NO_ROOMING = "You don't have permission to room patients or check eligibility.";
+const NO_PAYMENTS = "You don't have permission to take payments.";
+const NO_LINKS = "You don't have permission to manage payment links.";
 const NO_NOTES = "You don't have permission to write visit notes.";
 const STATUS_CHANGES: StatusChange[] = ["advance", "undo", "no-show", "cancel"];
 
@@ -72,6 +90,9 @@ async function withAccess<T>(
 
 const withManager = <T>(run: (session: Session) => Promise<ActionResult<T>>) =>
   withAccess((access) => access.canManage, NO_MANAGE, run);
+
+const withRooming = <T>(run: (session: Session) => Promise<ActionResult<T>>) =>
+  withAccess((access) => access.canRoom, NO_ROOMING, run);
 
 /** The browser sends back the day and filters it is showing. */
 async function shownDay(session: Session, query: ScheduleQuery) {
@@ -118,14 +139,16 @@ export async function changeStatusAction(
   expectedUpdatedAt: string,
   change: StatusChange,
   reason = "",
+  roomId: string | null = null,
 ): Promise<ActionResult<SavedDay>> {
-  return withManager(async (session) => {
+  // Rooming needs less than the other steps; changeStatus checks which one this is.
+  return withRooming(async (session) => {
     if (!STATUS_CHANGES.includes(change)) return invalid({ form: "Unknown status change." });
     const cancellationReason = line(reason);
     if (cancellationReason && cancellationReason.length > 500) {
       return invalid({ form: "Cancellation reason must be 500 characters or fewer." });
     }
-    await changeStatus(session, id, expectedUpdatedAt, change, cancellationReason);
+    await changeStatus(session, id, expectedUpdatedAt, change, cancellationReason, asUuid(roomId));
     const shown = await shownDay(session, query);
     return { ok: true, data: await reloadDay(session, shown, shown.date) };
   });
@@ -158,7 +181,117 @@ export async function findPatientsAction(text: string): Promise<ActionResult<Pat
 export async function checkSlotAction(formData: FormData, excludeId: string | null): Promise<ActionResult<SlotWarnings>> {
   return withManager(async (session) => {
     const slot = parseSlot(formData);
-    const data = slot ? await checkSlot(session, slot, line(formData.get("roomNumber")), asUuid(excludeId)) : [];
+    const data = slot ? await checkSlot(session, slot, asUuid(formData.get("roomId")), asUuid(excludeId)) : [];
     return { ok: true, data };
   });
+}
+
+// ─── Rooms ──────────────────────────────────────────────────
+
+export async function loadRoomChoicesAction(id: string): Promise<ActionResult<RoomChoice[]>> {
+  return withRooming(async (session) => ({ ok: true, data: await getRoomChoices(session, id) }));
+}
+
+export async function changeRoomAction(
+  query: ScheduleQuery,
+  id: string,
+  expectedUpdatedAt: string,
+  roomId: string,
+): Promise<ActionResult<SavedDay>> {
+  return withRooming(async (session) => {
+    await changeRoom(session, id, expectedUpdatedAt, asUuid(roomId));
+    const shown = await shownDay(session, query);
+    return { ok: true, data: await reloadDay(session, shown, shown.date), notice: "Room changed." };
+  });
+}
+
+// ─── Payments ───────────────────────────────────────────────
+
+export async function loadOpenBalancesAction(id: string): Promise<ActionResult<OpenBalance[]>> {
+  return withAccess(
+    (access) => access.canCollect,
+    NO_PAYMENTS,
+    async (session) => ({ ok: true, data: await getOpenBalances(session, id) }),
+  );
+}
+
+export async function collectPaymentAction(
+  query: ScheduleQuery,
+  id: string,
+  formData: FormData,
+): Promise<ActionResult<SavedDay>> {
+  return withAccess(
+    (access) => access.canCollect,
+    NO_PAYMENTS,
+    async (session) => {
+      const parsed = parseCollect(formData);
+      if (!parsed.ok) return invalid(parsed.errors);
+      await collectPayment(session, id, parsed.input);
+      const shown = await shownDay(session, query);
+      const notice = `Recorded a payment of ${formatCents(parsed.input.amountCents)}.`;
+      return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
+    },
+  );
+}
+
+export async function verifyEligibilityAction(
+  query: ScheduleQuery,
+  id: string,
+  expectedUpdatedAt: string,
+  formData: FormData,
+): Promise<ActionResult<SavedDay>> {
+  return withRooming(async (session) => {
+    const parsed = parseEligibility(formData);
+    if (!parsed.ok) return invalid(parsed.errors);
+    const { amountCents } = parsed.input;
+    await verifyEligibility(session, id, expectedUpdatedAt, amountCents);
+    const shown = await shownDay(session, query);
+    const notice = amountCents === 0 ? "Nothing due. The visit is confirmed." : "Payment link created.";
+    return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
+  });
+}
+
+export async function withdrawLinkAction(
+  query: ScheduleQuery,
+  id: string,
+  expectedUpdatedAt: string,
+): Promise<ActionResult<SavedDay>> {
+  return withAccess(
+    (access) => access.canShareLinks,
+    NO_LINKS,
+    async (session) => {
+      await withdrawLink(session, id, expectedUpdatedAt);
+      const shown = await shownDay(session, query);
+      const notice = "Payment link withdrawn. The visit is back to Pending Eligibility.";
+      return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
+    },
+  );
+}
+
+/** Development only. Sends a signed message to the real webhook address, as a payment provider would. */
+export async function simulatePaymentAction(query: ScheduleQuery, id: string): Promise<ActionResult<SavedDay>> {
+  return withAccess(
+    (access) => access.canSimulatePayment,
+    "Simulated payments work only in development.",
+    async (session) => {
+      const secret = getWebhookSecret();
+      if (!secret) {
+        return invalid({ form: "Set PAYMENT_WEBHOOK_SECRET in .env (openssl rand -hex 32), then restart the server." });
+      }
+      const data = { ...(await getSimulatedPayment(session, id)), currency: "usd" };
+      const body = JSON.stringify({ type: "payment.succeeded", data });
+      // Always this machine. Only the port comes from the request.
+      const port = (await headers()).get("host")?.match(/:(\d{1,5})$/)?.[1] ?? "3001";
+      const response = await fetch(`http://localhost:${port}/api/webhooks/payments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [SIGNATURE_HEADER]: signWebhook(body, secret) },
+        body,
+        cache: "no-store",
+      });
+      if (!response.ok) return invalid({ form: `The payment webhook answered ${response.status}. Nothing was marked as paid.` });
+      const shown = await shownDay(session, query);
+      const notice = `Webhook received: ${formatCents(data.amountCents)} paid.`;
+      return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
+    },
+  );
 }

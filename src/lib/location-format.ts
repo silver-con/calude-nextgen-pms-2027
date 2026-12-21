@@ -1,9 +1,13 @@
 // Labels and plain data shapes for locations, operating hours and provider
 // shifts. Safe to import from client components: no database access here.
-import type { LocationType } from "@/app/generated/prisma/enums";
+import type { LocationType, RoomType } from "@/app/generated/prisma/enums";
 import { formatLocalTime } from "./appointment-format";
 
 export const LOCATION_TYPE_LABELS: Record<LocationType, string> = { PHYSICAL: "Physical", TELEHEALTH: "Telehealth" };
+
+export const ROOM_TYPE_LABELS: Record<RoomType, string> = { EXAM: "Exam", PROCEDURE: "Procedure", TRIAGE: "Triage" };
+
+export type RoomItem = { id: string; name: string; roomType: RoomType; isActive: boolean; updatedAt: string };
 
 /** 0 = Sunday ... 6 = Saturday, as stored. */
 export const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

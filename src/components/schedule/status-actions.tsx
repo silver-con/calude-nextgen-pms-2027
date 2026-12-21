@@ -3,64 +3,84 @@
 import {
   type AppointmentItem,
   canCancel,
+  canCollectFor,
   canMarkNoShow,
+  canVerifyEligibility,
   editMode,
-  NEXT_STEP,
+  isRoomingStep,
+  nextStep,
   previousStatus,
+  type ScheduleAccess,
   STATUS_LABELS,
   type StatusChange,
 } from "@/src/lib/appointment-format";
 import { SmallButton } from "../clinical/ui";
 
-/** The next step as one main button, with undo, edit, no-show and cancel beside it. */
+const MAIN_BUTTON =
+  "rounded bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50";
+
+/** The next step as one main button, with the other steps this user may take beside it. */
 export function StatusActions({
   appointment,
+  access,
   disabled,
   onChange,
+  onVerify,
+  onCollect,
   onEdit,
   onCancel,
 }: {
   appointment: AppointmentItem;
+  access: ScheduleAccess;
   disabled: boolean;
   onChange: (change: StatusChange) => void;
+  onVerify: () => void;
+  onCollect: () => void;
   onEdit: () => void;
   onCancel: () => void;
 }) {
-  const { status, checkedInAt, hasNote } = appointment;
-  const next = NEXT_STEP[status];
-  const previous = previousStatus(status, checkedInAt !== null);
+  const { status, checkedInAt, hasNote, isTelehealth } = appointment;
+  const { canManage, canRoom, canCollect } = access;
+  const next = nextStep(status, isTelehealth);
+  const previous = previousStatus(status, checkedInAt !== null, isTelehealth);
   const mode = editMode(status);
   // The database refuses to undo a check-in once a note is linked.
   const undoBlocked = status === "CHECKED_IN" && hasNote;
+  const canMoveTo = (to: AppointmentItem["status"]) => canManage || (canRoom && isRoomingStep(status, to));
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {next && (
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => onChange("advance")}
-          className="rounded bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
-        >
+      {next && canMoveTo(next.to) && (
+        <button type="button" disabled={disabled} onClick={() => onChange("advance")} className={MAIN_BUTTON}>
           {next.label}
         </button>
       )}
-      {previous && !undoBlocked && (
+      {canRoom && canVerifyEligibility(status, isTelehealth) && (
+        <button type="button" disabled={disabled} onClick={onVerify} className={MAIN_BUTTON}>
+          Verify Eligibility & Set Copay
+        </button>
+      )}
+      {canCollect && canCollectFor(status, isTelehealth) && (
+        <SmallButton disabled={disabled} onClick={onCollect}>
+          Collect Payment
+        </SmallButton>
+      )}
+      {previous && !undoBlocked && canMoveTo(previous) && (
         <SmallButton disabled={disabled} onClick={() => onChange("undo")}>
           Undo to {STATUS_LABELS[previous]}
         </SmallButton>
       )}
-      {mode && (
+      {canManage && mode && (
         <SmallButton disabled={disabled} onClick={onEdit}>
           {mode === "reschedule" ? "Reschedule" : "Edit"}
         </SmallButton>
       )}
-      {canMarkNoShow(status) && (
+      {canManage && canMarkNoShow(status) && (
         <SmallButton disabled={disabled} onClick={() => onChange("no-show")}>
           No Show
         </SmallButton>
       )}
-      {canCancel(status) && (
+      {canManage && canCancel(status) && (
         <SmallButton tone="danger" disabled={disabled} onClick={onCancel}>
           Cancel
         </SmallButton>

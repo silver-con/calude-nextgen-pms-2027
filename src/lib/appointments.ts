@@ -14,9 +14,12 @@ import {
   editMode,
   formatLocalTime,
   formatTime,
+  isRoomingStep,
   needsRoom,
-  NEXT_STEP,
+  nextStep,
   previousStatus,
+  ROOMED,
+  type RoomChoice,
   type SavedDay,
   type ScheduleAccess,
   type ScheduleDay,
@@ -27,17 +30,21 @@ import {
 } from "./appointment-format";
 import type { BookingInput, DetailsInput, RescheduleInput, SlotInput } from "./appointment-input";
 import { recordAuditLog } from "./audit";
-import { ForbiddenError, getEffectivePermissions, type Session } from "./auth";
+import { ForbiddenError, getEffectivePermissions, isDevAuthBypassEnabled, type Session } from "./auth";
 import { audit, ClinicalInputError, diff, withPatientLock } from "./clinical";
 import { localDateTimeIn, zonedTimeToUtc } from "./clinical-input";
 import { type LocationAccess, canUseLocation, getLocationAccess } from "./location-access";
 import { checkHeader, createDraft, getNoteAccess } from "./encounters";
 import { formatAge, todayIn } from "./patient-format";
 import { getOrganizationTimezone, VIEW_PATIENTS } from "./patients";
+import { paymentPath } from "./payment-format";
+import { movePaymentLinks, withdrawPaymentLinks } from "./payment-links";
 import { type DbClient, prisma } from "./prisma";
 
 export const VIEW_SCHEDULE = "schedule.view";
 export const MANAGE_SCHEDULE = "schedule.manage";
+export const MANAGE_ROOMING = "rooming.manage";
+export const COLLECT_PAYMENTS = "payments.collect";
 
 const RESOURCE = "Appointment";
 const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -50,8 +57,16 @@ const personName = (user: { firstName: string; lastName: string }) => `${user.fi
 
 export function getScheduleAccess(permissions: ReadonlySet<string>): ScheduleAccess {
   const notes = getNoteAccess(permissions);
+  const canView = permissions.has(VIEW_SCHEDULE);
+  const canManage = canView && permissions.has(MANAGE_SCHEDULE);
+  const canRoom = canManage || (canView && permissions.has(MANAGE_ROOMING));
+  const canCollect = canView && permissions.has(COLLECT_PAYMENTS);
   return {
-    canManage: permissions.has(VIEW_SCHEDULE) && permissions.has(MANAGE_SCHEDULE),
+    canManage,
+    canRoom,
+    canCollect,
+    canShareLinks: canRoom || canCollect,
+    canSimulatePayment: isDevAuthBypassEnabled() && (canRoom || canCollect),
     canOpenChart: permissions.has(VIEW_PATIENTS),
     canViewNotes: notes.canView,
     canEditNotes: notes.canEdit,
@@ -67,12 +82,13 @@ export async function listScheduleLocations(organizationId: string, db: DbClient
     db.clinicLocation.findMany({
       where: { organizationId },
       orderBy: [{ name: "asc" }, { id: "asc" }],
-      select: { id: true, name: true, timezone: true, isActive: true, deletedAt: true },
+      select: { id: true, name: true, timezone: true, type: true, isActive: true, deletedAt: true },
     }),
   ]);
-  return locations.map(({ id, name, timezone, isActive, deletedAt }) => ({
+  return locations.map(({ id, name, timezone, type, isActive, deletedAt }) => ({
     id,
     name,
+    isTelehealth: type === "TELEHEALTH",
     timeZone: timezone ?? fallback,
     isOpen: isActive && !deletedAt,
   }));
@@ -129,7 +145,7 @@ async function loadDay(
     },
   }));
   const name = { select: { id: true, firstName: true, lastName: true } };
-  const [rows, rules] = await Promise.all([
+  const [rows, rules, rooms] = await Promise.all([
     prisma.appointment.findMany({
       where: { organizationId, deletedAt: null, providerId: providerId || undefined, OR: windows },
       orderBy: [{ startTime: "asc" }, { id: "asc" }],
@@ -137,12 +153,27 @@ async function loadDay(
         patient: { select: { id: true, firstName: true, lastName: true, mrn: true, dateOfBirth: true } },
         provider: name,
         encounter: { select: { id: true, status: true, deletedAt: true } },
+        payments: {
+          where: { organizationId, deletedAt: null, status: { in: ["PAID", "PENDING_LINK", "FAILED"] } },
+          orderBy: { createdAt: "desc" },
+          select: { status: true, amountCents: true, paymentLinkToken: true, paymentLinkExpiresAt: true },
+        },
       },
     }),
     prisma.providerScheduleRule.findMany({
       where: liveRules(organizationId),
       orderBy: [{ startTimeLocal: "asc" }, { id: "asc" }],
       include: { provider: name },
+    }),
+    prisma.clinicRoom.findMany({
+      where: {
+        organizationId,
+        locationId: { in: allLocations.map(({ id }) => id) },
+        isActive: true,
+        deletedAt: null,
+      },
+      orderBy: [{ name: "asc" }, { id: "asc" }],
+      select: { id: true, locationId: true, name: true },
     }),
   ]);
 
@@ -151,6 +182,7 @@ async function loadDay(
     const { timeZone } = location;
     const [localDate, time] = localDateTimeIn(timeZone, row.startTime).split("T");
     const note = row.encounter;
+    const link = row.payments.find(({ status }) => status !== "PAID");
     const canOpenNote =
       note !== null && !note.deletedAt && access.canViewNotes && (note.status !== "DRAFT" || access.canEditNotes);
     return {
@@ -163,7 +195,18 @@ async function loadDay(
       durationMinutes: row.durationMinutes,
       visitType: row.visitType,
       reasonForVisit: row.reasonForVisit,
+      isTelehealth: row.visitType === "TELEHEALTH" || location.isTelehealth,
+      roomId: row.roomId,
       roomNumber: row.roomNumber,
+      paidCents: row.payments.reduce((sum, { status, amountCents }) => sum + (status === "PAID" ? amountCents : 0), 0),
+      paymentLink: link
+        ? {
+            path: access.canShareLinks && link.paymentLinkToken ? paymentPath(link.paymentLinkToken) : null,
+            amountCents: link.amountCents,
+            expiresAt: link.paymentLinkExpiresAt?.toISOString() ?? null,
+            isExpired: link.paymentLinkExpiresAt !== null && link.paymentLinkExpiresAt.getTime() <= Date.now(),
+          }
+        : null,
       status: row.status,
       checkedInAt: row.checkedInAt?.toISOString() ?? null,
       cancellationReason: row.cancellationReason,
@@ -175,7 +218,7 @@ async function loadDay(
         age: formatAge(row.patient.dateOfBirth, todayIn(timeZone)),
       },
       provider: { id: row.provider.id, name: personName(row.provider) },
-      location: { id: location.id, name: location.name },
+      location: { id: location.id, name: location.name, isTelehealth: location.isTelehealth },
       outsideHours:
         row.status !== "CANCELLED" &&
         row.status !== "NO_SHOW" &&
@@ -218,7 +261,7 @@ async function loadDay(
       start: rule.startTimeLocal,
       end: rule.endTimeLocal,
     }));
-  return { date, appointments, hours, shifts };
+  return { date, appointments, hours, shifts, rooms };
 }
 
 /** Loads a day for the page and records the HIPAA VIEW entry for it. */
@@ -261,7 +304,7 @@ async function resolveSlot(db: DbClient, organizationId: string, slot: SlotInput
 export async function checkSlot(
   session: Session,
   slot: SlotInput,
-  roomNumber: string | null,
+  roomId: string | null,
   excludeId: string | null,
 ): Promise<SlotWarnings> {
   const { organizationId } = session;
@@ -273,13 +316,13 @@ export async function checkSlot(
       where: { organizationId, id: slot.providerId },
       select: { firstName: true, lastName: true },
     }),
-    roomNumber
+    roomId
       ? prisma.appointment.findFirst({
           where: {
             organizationId,
             deletedAt: null,
             locationId: slot.locationId,
-            roomNumber: { equals: roomNumber.replace(/[\\%_]/g, "\\$&"), mode: "insensitive" },
+            roomId,
             status: { notIn: ["CANCELLED", "NO_SHOW", "COMPLETED"] },
             startTime: { lt: endTime },
             endTime: { gt: startTime },
@@ -364,10 +407,11 @@ async function withOverlapCheck<T>(target: () => Overlap | null, save: () => Pro
 // ─── Saving ─────────────────────────────────────────────────
 
 /** Reads permissions inside the transaction, so a revoked permission stops the save. */
-async function requireManage(tx: Tx, session: Session) {
+export async function requireScheduleAccess(tx: Tx, session: Session, allowed: (access: ScheduleAccess) => boolean) {
   const permissions = await getEffectivePermissions(session.userId, session.organizationId, tx);
-  for (const key of [VIEW_SCHEDULE, MANAGE_SCHEDULE]) if (!permissions.has(key)) throw new ForbiddenError(key);
+  if (!allowed(getScheduleAccess(permissions))) throw new ForbiddenError(MANAGE_SCHEDULE);
 }
+const requireManage = (tx: Tx, session: Session) => requireScheduleAccess(tx, session, ({ canManage }) => canManage);
 
 /** Staff limited to certain locations can only book there. */
 async function requireLocation(db: DbClient, { userId, organizationId }: Session, locationId: string) {
@@ -395,7 +439,7 @@ async function holdLocation(tx: Tx, organizationId: string, slot: SlotInput, sta
  * Locks the appointment, so two people can't change it at once. Refuses one at
  * a location this user can't use.
  */
-async function lockAppointment(tx: Tx, session: Session, id: string): Promise<Appointment> {
+export async function lockAppointment(tx: Tx, session: Session, id: string): Promise<Appointment> {
   const { userId, organizationId } = session;
   if (!UUID_PATTERN.test(id)) throw new ClinicalInputError(NOT_FOUND);
   await tx.$queryRaw`
@@ -412,42 +456,43 @@ async function lockAppointment(tx: Tx, session: Session, id: string): Promise<Ap
 
 // ─── Rooms ──────────────────────────────────────────────────
 
+const CHOOSE_ROOM = "Choose a room before moving the patient.";
+
 /**
- * Matches the typed room to one of the location's active rooms. The database
- * then keeps roomNumber as the room's name. Text that matches no room is kept
- * until the visit needs a real one.
+ * Checks the chosen room. The database keeps roomNumber as the room's name.
+ * Rooms typed as free text before real rooms existed stay until one is chosen.
  */
 async function resolveRoom(
   tx: Tx,
   organizationId: string,
-  visit: Pick<Appointment, "locationId" | "visitType" | "roomNumber" | "status">,
+  visit: Pick<Appointment, "locationId" | "status"> & { roomId: string | null; isTelehealth: boolean },
   current?: Appointment,
 ): Promise<{ roomId: string | null; roomNumber: string | null }> {
-  const { locationId, roomNumber } = visit;
-  // Unchanged: keep the link, even if the room was renamed or turned off since.
-  if (current?.roomId && current.locationId === locationId && current.roomNumber === roomNumber) {
-    return { roomId: current.roomId, roomNumber };
+  const { locationId, roomId } = visit;
+  if (visit.isTelehealth) return { roomId: null, roomNumber: null };
+  const stays = current?.locationId === locationId;
+  // Unchanged: keep the link, even if the room was turned off since.
+  if (roomId && stays && current.roomId === roomId && !needsRoomNow(current, visit.status)) {
+    return { roomId, roomNumber: current.roomNumber };
   }
-  const rooms = await tx.clinicRoom.findMany({
-    where: { organizationId, locationId, isActive: true, deletedAt: null },
-    orderBy: [{ name: "asc" }, { id: "asc" }],
-    select: { id: true, name: true },
-  });
-  const typed = roomNumber?.trim().toLowerCase();
-  const room = typed ? rooms.find(({ name }) => name.trim().toLowerCase() === typed) : undefined;
-  if (room) return { roomId: room.id, roomNumber: room.name };
-  if (needsRoom(visit.status) && !(await isTelehealth(tx, organizationId, visit))) {
-    const names = rooms.map(({ name }) => name).join(", ");
-    throw new ClinicalInputError(
-      names ? `Assign one of this location's rooms first: ${names}.` : "This location has no active rooms.",
-      "roomNumber",
-    );
+  if (roomId) {
+    const room = await tx.clinicRoom.findFirst({
+      where: { organizationId, locationId, id: roomId, isActive: true, deletedAt: null },
+      select: { id: true, name: true },
+    });
+    if (!room) throw new ClinicalInputError("Choose one of this location's active rooms.", "roomId");
+    return { roomId: room.id, roomNumber: room.name };
   }
-  return { roomId: null, roomNumber };
+  if (needsRoom(visit.status)) throw new ClinicalInputError(CHOOSE_ROOM, "roomId");
+  return { roomId: null, roomNumber: stays && !current.roomId ? current.roomNumber : null };
 }
 
+/** The visit is about to enter a room, so the room must still be active. */
+const needsRoomNow = (current: Appointment, status: Appointment["status"]) =>
+  needsRoom(status) && !needsRoom(current.status);
+
 /** The same rule as the database: the visit type or the location is telehealth. */
-async function isTelehealth(tx: Tx, organizationId: string, visit: Pick<Appointment, "locationId" | "visitType">) {
+export async function isTelehealthVisit(tx: Tx, organizationId: string, visit: Pick<Appointment, "locationId" | "visitType">) {
   if (visit.visitType === "TELEHEALTH") return true;
   return (await tx.clinicLocation.count({ where: { organizationId, id: visit.locationId, type: "TELEHEALTH" } })) > 0;
 }
@@ -486,7 +531,7 @@ const snapshot = (row: AuditedFields) => ({
 });
 
 /** Saves only what changed, with its UPDATE entry. Saving no change records nothing. */
-async function applyChange(tx: Tx, session: Session, current: Appointment, data: Partial<AuditedFields>) {
+export async function applyChange(tx: Tx, session: Session, current: Appointment, data: Partial<AuditedFields>) {
   const { organizationId } = session;
   const { keys, changes } = diff(snapshot(current), snapshot({ ...current, ...data }));
   if (keys.length === 0) return;
@@ -496,12 +541,13 @@ async function applyChange(tx: Tx, session: Session, current: Appointment, data:
 
 export async function bookAppointment(session: Session, input: BookingInput) {
   const { organizationId } = session;
-  const { patientId, date, time, ...fields } = input;
+  const { patientId, date, time, locationId, durationMinutes, visitType, reasonForVisit } = input;
   if (!DURATIONS.includes(input.durationMinutes)) {
     throw new ClinicalInputError("Choose a duration from the list.", "durationMinutes");
   }
   const { startTime, endTime, timeZone } = await resolveSlot(prisma, organizationId, input);
   const { providerId } = input;
+  const fields = { providerId, locationId, durationMinutes, visitType, reasonForVisit };
 
   return withOverlapCheck(
     () => ({ organizationId, id: null, patientId, providerId, startTime, endTime, timeZone }),
@@ -517,9 +563,11 @@ export async function bookAppointment(session: Session, input: BookingInput) {
         });
         if (!patient) throw new ClinicalInputError("Choose an active patient from the search results.", "patientId");
 
-        const room = await resolveRoom(tx, organizationId, { ...fields, status: "SCHEDULED" });
+        const isTelehealth = await isTelehealthVisit(tx, organizationId, input);
+        const status = isTelehealth ? "PENDING_ELIGIBILITY" : "SCHEDULED";
+        const room = await resolveRoom(tx, organizationId, { ...input, status, isTelehealth });
         const row = await tx.appointment.create({
-          data: { organizationId, patientId, ...fields, ...room, startTime, endTime, createdByUserId: session.userId },
+          data: { organizationId, patientId, ...fields, ...room, status, startTime, endTime, createdByUserId: session.userId },
         });
         await audit(tx, session, "CREATE", RESOURCE, row.id, { before: null, after: { patientId, ...snapshot(row) } });
         return {
@@ -530,7 +578,7 @@ export async function bookAppointment(session: Session, input: BookingInput) {
   );
 }
 
-function checkCurrent(current: Appointment, expectedUpdatedAt: string) {
+export function checkCurrent(current: Appointment, expectedUpdatedAt: string) {
   if (current.updatedAt.toISOString() !== expectedUpdatedAt) throw new ClinicalInputError(STALE_MESSAGE);
 }
 
@@ -541,8 +589,8 @@ export async function rescheduleAppointment(
   input: RescheduleInput,
 ) {
   const { organizationId } = session;
-  const { providerId, locationId, durationMinutes, visitType, roomNumber, reasonForVisit } = input;
-  const fields = { providerId, locationId, durationMinutes, visitType, roomNumber, reasonForVisit };
+  const { providerId, locationId, durationMinutes, visitType, reasonForVisit } = input;
+  const fields = { providerId, locationId, durationMinutes, visitType, reasonForVisit };
   const { startTime, endTime, timeZone } = await resolveSlot(prisma, organizationId, input);
   let patientId = "";
 
@@ -563,14 +611,23 @@ export async function rescheduleAppointment(
         await requireLocation(tx, session, input.locationId);
         await holdLocation(tx, organizationId, input, startTime);
         await checkHeader(tx, organizationId, input, current);
-        if (TELEHEALTH_PRE_VISIT.includes(current.status) && !(await isTelehealth(tx, organizationId, fields))) {
-          throw new ClinicalInputError(
-            "This visit is waiting for eligibility or payment, so it must stay a telehealth visit.",
-            "visitType",
-          );
+        const wasTelehealth = await isTelehealthVisit(tx, organizationId, current);
+        const isTelehealth = await isTelehealthVisit(tx, organizationId, fields);
+        let { status } = current;
+        if (status === "AWAITING_PAYMENT" && !isTelehealth) {
+          throw new ClinicalInputError("Withdraw the payment link before changing this to an in-clinic visit.", "visitType");
         }
-        const room = await resolveRoom(tx, organizationId, { ...fields, status: current.status }, current);
-        await applyChange(tx, session, current, { ...fields, ...room, startTime, endTime });
+        // Each kind of visit starts at its own first step.
+        if (TELEHEALTH_PRE_VISIT.includes(status) && !isTelehealth) status = "SCHEDULED";
+        else if (isTelehealth && !wasTelehealth) status = "PENDING_ELIGIBILITY";
+        const room = await resolveRoom(
+          tx,
+          organizationId,
+          { locationId, roomId: input.roomId, status, isTelehealth },
+          current,
+        );
+        await applyChange(tx, session, current, { ...fields, ...room, status, startTime, endTime });
+        await movePaymentLinks(tx, session, id, startTime);
         return { savedDate: input.date, notice: "Appointment updated." };
       }),
   );
@@ -585,21 +642,78 @@ export async function updateDetails(session: Session, id: string, expectedUpdate
     if (editMode(current.status) === null) {
       throw new ClinicalInputError("This visit is closed. Undo its status first to change it.");
     }
-    const room = await resolveRoom(tx, session.organizationId, { ...current, roomNumber: input.roomNumber }, current);
-    await applyChange(tx, session, current, { ...input, ...room });
+    const isTelehealth = await isTelehealthVisit(tx, session.organizationId, current);
+    const room = await resolveRoom(
+      tx,
+      session.organizationId,
+      { ...current, roomId: input.roomId, isTelehealth },
+      current,
+    );
+    await applyChange(tx, session, current, { reasonForVisit: input.reasonForVisit, ...room });
   });
 }
 
-function statusUpdate(current: Appointment, change: StatusChange, reason: string | null): Partial<AuditedFields> {
+/** Moves a patient who is already in a room to another one. */
+export async function changeRoom(session: Session, id: string, expectedUpdatedAt: string, roomId: string | null) {
+  await prisma.$transaction(async (tx) => {
+    await requireScheduleAccess(tx, session, ({ canRoom }) => canRoom);
+    const current = await lockAppointment(tx, session, id);
+    checkCurrent(current, expectedUpdatedAt);
+    const isTelehealth = await isTelehealthVisit(tx, session.organizationId, current);
+    if (!ROOMED.includes(current.status) || isTelehealth) {
+      throw new ClinicalInputError("Only a visit that is in a room can be moved to another one.");
+    }
+    const room = await resolveRoom(tx, session.organizationId, { ...current, roomId, isTelehealth }, current);
+    await applyChange(tx, session, current, room);
+  });
+}
+
+/** The room selector's list: active rooms at the visit's location, and who is in them now. */
+export async function getRoomChoices(session: Session, id: string): Promise<RoomChoice[]> {
+  const { userId, organizationId } = session;
+  const visit = UUID_PATTERN.test(id)
+    ? await prisma.appointment.findFirst({ where: { organizationId, id, deletedAt: null }, select: { locationId: true } })
+    : null;
+  if (!visit) throw new ClinicalInputError(NOT_FOUND);
+  if (!canUseLocation(await getLocationAccess(userId, organizationId), visit.locationId)) {
+    throw new ClinicalInputError("This appointment is at a location you don't have access to.");
+  }
+  const rooms = await prisma.clinicRoom.findMany({
+    where: { organizationId, locationId: visit.locationId, isActive: true, deletedAt: null },
+    orderBy: [{ name: "asc" }, { id: "asc" }],
+    select: {
+      id: true,
+      name: true,
+      roomType: true,
+      appointments: {
+        // Any day: a visit left in a room yesterday still holds it.
+        where: { organizationId, deletedAt: null, status: { in: ROOMED }, id: { not: id } },
+        orderBy: { startTime: "asc" },
+        select: { provider: { select: { firstName: true, lastName: true } } },
+      },
+    },
+  });
+  return rooms.map(({ appointments, ...room }) => ({
+    ...room,
+    occupiedBy: [...new Set(appointments.map(({ provider }) => personName(provider)))],
+  }));
+}
+
+function statusUpdate(
+  current: Appointment,
+  change: StatusChange,
+  reason: string | null,
+  isTelehealth: boolean,
+): Partial<AuditedFields> {
   const { status } = current;
   switch (change) {
     case "advance": {
-      const step = NEXT_STEP[status];
+      const step = nextStep(status, isTelehealth);
       if (!step) break;
       return { status: step.to, ...(step.to === "CHECKED_IN" ? { checkedInAt: new Date() } : {}) };
     }
     case "undo": {
-      const to = previousStatus(status, current.checkedInAt !== null);
+      const to = previousStatus(status, current.checkedInAt !== null, isTelehealth);
       if (!to) break;
       if (status === "CHECKED_IN" && current.encounterId) {
         throw new ClinicalInputError("This check-in can't be undone because a SOAP note is linked to the visit.");
@@ -621,6 +735,7 @@ export async function changeStatus(
   expectedUpdatedAt: string,
   change: StatusChange,
   reason: string | null,
+  roomId: string | null = null,
 ) {
   const { organizationId } = session;
   const timeZone = await getOrganizationTimezone(organizationId);
@@ -630,17 +745,29 @@ export async function changeStatus(
     () => overlap,
     () =>
       prisma.$transaction(async (tx) => {
-        await requireManage(tx, session);
+        await requireScheduleAccess(tx, session, ({ canRoom }) => canRoom);
         const current = await lockAppointment(tx, session, id);
         const { patientId, providerId, startTime, endTime } = current;
         overlap = { organizationId, id, patientId, providerId, startTime, endTime, timeZone };
         checkCurrent(current, expectedUpdatedAt);
-        const update = statusUpdate(current, change, reason);
-        // The Room step links the room typed earlier, or asks for one.
-        const room = needsRoom(update.status ?? current.status)
-          ? await resolveRoom(tx, organizationId, { ...current, ...update }, current)
-          : {};
+        const isTelehealth = await isTelehealthVisit(tx, organizationId, current);
+        const update = statusUpdate(current, change, reason, isTelehealth);
+        const status = update.status ?? current.status;
+        if (!isRoomingStep(current.status, status)) await requireManage(tx, session);
+        // Entering a room always takes an explicit choice, even if one was planned.
+        const entering = current.status === "CHECKED_IN" && status === "IN_ROOM";
+        const room =
+          needsRoom(status) && !isTelehealth
+            ? await resolveRoom(
+                tx,
+                organizationId,
+                { ...current, status, roomId: roomId ?? (entering ? null : current.roomId), isTelehealth },
+                current,
+              )
+            : {};
         await applyChange(tx, session, current, { ...update, ...room });
+        // Nobody should pay for a visit that won't happen.
+        if (status === "CANCELLED" || status === "NO_SHOW") await withdrawPaymentLinks(tx, session, id);
       }),
   );
 }

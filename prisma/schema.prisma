@@ -111,6 +111,21 @@ enum MedicationStatus {
   ON_HOLD
 }
 
+enum VisitType {
+  NEW_PATIENT
+  ESTABLISHED_PATIENT
+  URGENT_CARE
+  TELEHEALTH
+  FOLLOW_UP
+  ANNUAL_PHYSICAL
+}
+
+enum EncounterStatus {
+  DRAFT
+  SIGNED
+  AMENDED
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -144,6 +159,10 @@ model Organization {
   patientProblems     PatientProblem[]
   patientMedications  PatientMedication[]
   patientVitals       PatientVital[]
+  encounters          Encounter[]
+  encounterDiagnoses  EncounterDiagnosis[]
+  encounterProcedures EncounterProcedure[]
+  encounterAmendments EncounterAmendment[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -169,6 +188,7 @@ model ClinicLocation {
   deletedAt      DateTime?    @db.Timestamptz(6)
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  encounters   Encounter[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -209,6 +229,9 @@ model User {
   problemsRecorded    PatientProblem[]         @relation("ProblemRecordedBy")
   medicationsRecorded PatientMedication[]      @relation("MedicationRecordedBy")
   vitalsRecorded      PatientVital[]           @relation("VitalRecordedBy")
+  encountersProvided  Encounter[]              @relation("EncounterProvider")
+  encountersSigned    Encounter[]              @relation("EncounterSignedBy")
+  encounterAmendments EncounterAmendment[]     @relation("EncounterAmendedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -418,6 +441,7 @@ model Patient {
   problems        PatientProblem[]
   medications     PatientMedication[]
   vitals          PatientVital[]
+  encounters      Encounter[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -594,4 +618,129 @@ model PatientVital {
 
   @@unique([organizationId, id])
   @@index([organizationId, patientId, recordedAt(sort: Desc)])
+}
+
+// ─────────────────────────────────────────────
+// 6. Encounters & SOAP notes
+// ─────────────────────────────────────────────
+// Signed notes are frozen by triggers in the migration SQL. Corrections are
+// appended as EncounterAmendment rows. Hard DELETE/TRUNCATE is blocked on all
+// four tables. CHECKs and partial unique indexes also live there.
+
+/// One clinical visit and its SOAP note. Always created as DRAFT.
+model Encounter {
+  id             String          @id @default(uuid(7)) @db.Uuid
+  organizationId String          @db.Uuid
+  /// Never changes after creation, even on a draft.
+  patientId      String          @db.Uuid
+  locationId     String          @db.Uuid
+  /// Rendering provider.
+  providerId     String          @db.Uuid
+  encounterDate  DateTime        @db.Timestamptz(6)
+  visitType      VisitType
+  status         EncounterStatus @default(DRAFT)
+  /// Optional on a draft, required to sign.
+  chiefComplaint String?         @db.VarChar(500)
+
+  // SOAP note. Optional on a draft; assessment and plan are required to sign.
+  subjective String? @db.Text
+  objective  String? @db.Text
+  assessment String? @db.Text
+  plan       String? @db.Text
+
+  // Sign-off. Both null on a draft, both set once signed, then never changed.
+  signedAt       DateTime? @db.Timestamptz(6)
+  signedByUserId String?   @db.Uuid
+
+  /// Latest amendment, copied from EncounterAmendment by a trigger.
+  amendedAt       DateTime? @db.Timestamptz(6)
+  amendmentReason String?   @db.VarChar(500)
+
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
+  /// Drafts only. A signed encounter cannot be soft-deleted.
+  deletedAt DateTime? @db.Timestamptz(6)
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  location     ClinicLocation       @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  provider     User                 @relation("EncounterProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  signedBy     User?                @relation("EncounterSignedBy", fields: [organizationId, signedByUserId], references: [organizationId, id], onDelete: Restrict)
+  diagnoses    EncounterDiagnosis[]
+  procedures   EncounterProcedure[]
+  amendments   EncounterAmendment[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, encounterDate(sort: Desc)])
+  @@index([organizationId, providerId, status, encounterDate(sort: Desc)])
+  @@index([organizationId, locationId, encounterDate(sort: Desc)])
+}
+
+/// ICD-10-CM diagnosis for the visit. Frozen once the encounter is signed.
+model EncounterDiagnosis {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  organizationId   String    @db.Uuid
+  encounterId      String    @db.Uuid
+  /// ICD-10-CM, stored uppercase with the dot, e.g. "E11.9", "I10".
+  icd10Code        String    @db.VarChar(8)
+  description      String    @db.VarChar(300)
+  /// 1 = primary, up to 12 (the CMS-1500 limit). Unique per encounter.
+  sequence         Int       @db.SmallInt
+  /// On signing, the app adds this to PatientProblem unless already listed.
+  addToProblemList Boolean   @default(false)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt        DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  encounter    Encounter    @relation(fields: [organizationId, encounterId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, icd10Code])
+}
+
+/// CPT / E&M / HCPCS code for the visit. Frozen once the encounter is signed.
+model EncounterProcedure {
+  id                      String    @id @default(uuid(7)) @db.Uuid
+  organizationId          String    @db.Uuid
+  encounterId             String    @db.Uuid
+  /// 5 characters, e.g. "99213", "G0439".
+  cptCode                 String    @db.VarChar(5)
+  /// Up to 4 two-character modifiers, e.g. "25" or "25,95".
+  modifier                String?   @db.VarChar(11)
+  description             String    @db.VarChar(300)
+  units                   Int       @default(1) @db.SmallInt
+  /// Up to 4 EncounterDiagnosis.sequence values, e.g. "1,2".
+  linkedDiagnosisSequence String?   @db.VarChar(11)
+  createdAt               DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt               DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt               DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  encounter    Encounter    @relation(fields: [organizationId, encounterId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, cptCode])
+}
+
+/// Addendum to a signed note. Append-only: UPDATE and DELETE are blocked, so
+/// there is no updatedAt or deletedAt.
+model EncounterAmendment {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  organizationId  String   @db.Uuid
+  encounterId     String   @db.Uuid
+  reason          String   @db.VarChar(500)
+  /// The added or corrected text, shown below the original note.
+  amendmentText   String   @db.Text
+  amendedByUserId String   @db.Uuid
+  createdAt       DateTime @default(now()) @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  encounter    Encounter    @relation(fields: [organizationId, encounterId], references: [organizationId, id], onDelete: Restrict)
+  amendedBy    User         @relation("EncounterAmendedBy", fields: [organizationId, amendedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, encounterId, createdAt])
 }

@@ -66,7 +66,7 @@ async function Dashboard() {
         </p>
       ) : (
         <>
-          {data.readyPatients && <ReadyPatients patients={data.readyPatients} />}
+          {data.readyPatients && <ReadyPatients patients={data.readyPatients} loadedAt={data.loadedAt} />}
           <KpiCards {...data} />
           <Workqueues data={data} />
         </>

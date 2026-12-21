@@ -47,6 +47,8 @@ async function loadToday(organizationId: string) {
       visitType: true,
       roomNumber: true,
       status: true,
+      checkedInAt: true,
+      statusChangedAt: true,
       locationId: true,
       patient: patientName,
       provider: patientName,
@@ -54,9 +56,11 @@ async function loadToday(organizationId: string) {
   });
   return {
     arrived: rows.filter(({ status }) => ["CHECKED_IN", "IN_ROOM", "READY_FOR_PROVIDER"].includes(status)).length,
-    appointments: rows.map(({ patient, provider, locationId, startTime, ...row }) => ({
+    appointments: rows.map(({ patient, provider, locationId, startTime, checkedInAt, statusChangedAt, ...row }) => ({
       ...row,
       startTime: startTime.toISOString(),
+      checkedInAt: checkedInAt?.toISOString() ?? null,
+      statusChangedAt: statusChangedAt?.toISOString() ?? null,
       timeZone: byId.get(locationId)!.timeZone,
       isTelehealth: row.visitType === "TELEHEALTH" || byId.get(locationId)!.isTelehealth,
       /** Named only when the clinic has more than one location. */
@@ -86,6 +90,7 @@ async function loadReadyPatients(organizationId: string, userId: string, access:
         roomNumber: true,
         status: true,
         checkedInAt: true,
+        statusChangedAt: true,
         locationId: true,
         patient: patientName,
         provider: patientName,
@@ -120,9 +125,11 @@ async function loadReadyPatients(organizationId: string, userId: string, access:
     });
   };
   return rows
-    .map(({ patient, provider, encounter, locationId, startTime, checkedInAt, ...row }) => ({
+    .map(({ patient, provider, encounter, locationId, startTime, checkedInAt, statusChangedAt, ...row }) => ({
       ...row,
       startTime: startTime.toISOString(),
+      checkedInAt: checkedInAt?.toISOString() ?? null,
+      statusChangedAt: statusChangedAt?.toISOString() ?? null,
       timeZone: byId.get(locationId)!.timeZone,
       isTelehealth: row.visitType === "TELEHEALTH" || byId.get(locationId)!.isTelehealth,
       patient: personName(patient),
@@ -340,6 +347,7 @@ export async function loadDashboard({ organizationId, userId }: Session, permiss
   ]);
   return {
     today: todayIn(timeZone),
+    loadedAt: new Date().toISOString(),
     canOpenChart,
     schedule,
     readyPatients,

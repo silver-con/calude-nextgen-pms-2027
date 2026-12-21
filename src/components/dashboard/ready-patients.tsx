@@ -9,9 +9,16 @@ import type { DashboardData } from "@/src/lib/dashboard";
 import { VISIT_TYPE_LABELS } from "@/src/lib/encounter-format";
 import { Badge } from "../clinical/ui";
 import { StatusPill } from "../schedule/status-pill";
+import { WaitTimer } from "../schedule/wait-timer";
 
 /** Patients roomed and ready, or back from a nurse procedure. The doctor's own come first. */
-export function ReadyPatients({ patients }: { patients: NonNullable<DashboardData["readyPatients"]> }) {
+export function ReadyPatients({
+  patients,
+  loadedAt,
+}: {
+  patients: NonNullable<DashboardData["readyPatients"]>;
+  loadedAt: string;
+}) {
   const router = useRouter();
   const [error, setError] = useState<{ id: string; text: string } | null>(null);
   const [pending, startTransition] = useTransition();
@@ -30,7 +37,7 @@ export function ReadyPatients({ patients }: { patients: NonNullable<DashboardDat
   return (
     <section
       aria-labelledby="ready-title"
-      className={`mb-4 rounded-lg border bg-white px-5 py-3.5 ${waiting ? "border-2 border-teal-600" : "border-slate-200"}`}
+      className={`mb-4 rounded-lg border bg-white px-5 py-3.5 ${waiting ? "border-2 border-emerald-600" : "border-slate-200"}`}
     >
       <h2 id="ready-title" className="font-semibold text-slate-900">
         Patients Ready for You ({patients.length})
@@ -45,7 +52,12 @@ export function ReadyPatients({ patients }: { patients: NonNullable<DashboardDat
                 <span className="text-base font-semibold text-slate-900">
                   {visit.isTelehealth ? "Telehealth" : visit.roomNumber}
                 </span>
-                <StatusPill status={visit.status} />
+                <span className="flex flex-wrap items-center justify-end gap-1.5">
+                  {visit.status === "READY_FOR_PROVIDER" && visit.statusChangedAt && (
+                    <WaitTimer since={visit.statusChangedAt} checkedInAt={visit.checkedInAt} loadedAt={loadedAt} />
+                  )}
+                  <StatusPill status={visit.status} />
+                </span>
               </div>
               {/* No prefetch: opening a note or chart is an audited VIEW. */}
               <Link href={visit.href} prefetch={false} className="font-medium text-teal-800 hover:underline">

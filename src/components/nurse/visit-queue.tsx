@@ -2,17 +2,19 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { formatTime, isRoomingStep, nextStep, previousStatus, ROOMED, STATUS_LABELS } from "@/src/lib/appointment-format";
+import { formatTime, isRoomingStep, nextStep, previousStatus, ROOMED, STATUS_LABELS, waitingSince } from "@/src/lib/appointment-format";
 import { formatIsoDate } from "@/src/lib/clinical-format";
 import type { NurseAccess, NurseVisit } from "@/src/lib/task-format";
 import { Badge, ClinicalCard, EmptyState, Notice, SmallButton } from "../clinical/ui";
 import { RoomSelector } from "../schedule/room-selector";
 import { StatusPill } from "../schedule/status-pill";
 import { TelehealthBadge } from "../schedule/telehealth-badge";
+import { WaitTimer } from "../schedule/wait-timer";
 import { PatientLink } from "./patient-link";
 
 type Props = {
   access: NurseAccess;
+  loadedAt: string;
   busy: boolean;
   error: { id: string; text: string } | null;
   showLocation: boolean;
@@ -54,6 +56,7 @@ function VisitRow({
   visit,
   intake,
   access,
+  loadedAt,
   busy,
   error,
   showLocation,
@@ -66,6 +69,7 @@ function VisitRow({
   const open = panel?.version === visit.updatedAt ? panel.kind : null;
   const show = (kind: "advance" | "room") => setPanel({ kind, version: visit.updatedAt });
 
+  const since = waitingSince(visit);
   const next = nextStep(status, isTelehealth);
   const previous = previousStatus(status, visit.checkedInAt !== null, isTelehealth);
   const canMoveTo = (to: NurseVisit["status"]) => access.canManage || (access.canRoom && isRoomingStep(status, to));
@@ -83,6 +87,7 @@ function VisitRow({
         <span className="flex flex-wrap items-center gap-1.5">
           {visit.otherDay && <Badge className="bg-amber-100 text-amber-900">From {formatIsoDate(visit.otherDay)}</Badge>}
           {isTelehealth && <TelehealthBadge />}
+          {since && <WaitTimer since={since} checkedInAt={visit.checkedInAt} loadedAt={loadedAt} />}
           <StatusPill status={status} />
         </span>
       </div>

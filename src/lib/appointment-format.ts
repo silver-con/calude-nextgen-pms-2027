@@ -19,20 +19,39 @@ export const STATUS_LABELS: Record<AppointmentStatus, string> = {
   CANCELLED: "Cancelled",
 };
 
+// One color language for the Schedule, Nurse Station and Dashboard. Solid: staff
+// are with the patient, or someone must act now. Tinted: waiting or done.
+export const TONES = {
+  slate: "bg-slate-200 text-slate-800",
+  amber: "bg-amber-100 text-amber-900",
+  indigo: "bg-indigo-100 text-indigo-900",
+  indigoSolid: "bg-indigo-700 text-white",
+  sky: "bg-sky-100 text-sky-900",
+  blueSolid: "bg-blue-700 text-white",
+  emerald: "bg-emerald-100 text-emerald-900",
+  emeraldSolid: "bg-emerald-700 text-white",
+  tealSolid: "bg-teal-700 text-white",
+  red: "bg-red-100 text-red-800",
+  redSolid: "bg-red-700 text-white",
+  purpleSolid: "bg-purple-700 text-white",
+  mint: "bg-green-50 text-green-800 ring-1 ring-green-300 ring-inset",
+  gray: "bg-slate-100 text-slate-600",
+};
+
 export const STATUS_CLASS: Record<AppointmentStatus, string> = {
-  PENDING_ELIGIBILITY: "bg-yellow-100 text-yellow-900",
-  AWAITING_PAYMENT: "bg-orange-100 text-orange-900",
-  SCHEDULED: "bg-slate-200 text-slate-800",
-  CONFIRMED: "bg-green-100 text-green-800",
-  CHECKED_IN: "bg-teal-100 text-teal-900",
-  IN_ROOM: "bg-violet-100 text-violet-800",
-  READY_FOR_PROVIDER: "bg-indigo-100 text-indigo-800",
-  WITH_PROVIDER: "bg-amber-100 text-amber-900",
-  NEEDS_PROCEDURE: "bg-red-700 text-white",
-  PROCEDURE_DONE: "bg-cyan-100 text-cyan-900",
-  COMPLETED: "bg-emerald-700 text-white",
-  NO_SHOW: "bg-red-100 text-red-800",
-  CANCELLED: "bg-slate-100 text-slate-500 line-through",
+  PENDING_ELIGIBILITY: TONES.amber,
+  AWAITING_PAYMENT: TONES.indigo,
+  SCHEDULED: TONES.slate,
+  CONFIRMED: TONES.emerald,
+  CHECKED_IN: TONES.sky,
+  IN_ROOM: TONES.blueSolid,
+  READY_FOR_PROVIDER: TONES.emeraldSolid,
+  WITH_PROVIDER: TONES.tealSolid,
+  NEEDS_PROCEDURE: TONES.redSolid,
+  PROCEDURE_DONE: TONES.purpleSolid,
+  COMPLETED: TONES.mint,
+  NO_SHOW: TONES.gray,
+  CANCELLED: `${TONES.gray} line-through`,
 };
 
 export const ELIGIBILITY_LABELS: Record<EligibilityStatus, string> = {
@@ -124,13 +143,17 @@ const INTAKE: AppointmentStatus[] = ["CHECKED_IN", "IN_ROOM", "READY_FOR_PROVIDE
 export const isRoomingStep = (from: AppointmentStatus, to: AppointmentStatus) =>
   from !== to && INTAKE.includes(from) && INTAKE.includes(to);
 
-/** Telehealth visits still waiting for someone to check eligibility. */
+/** In-clinic visits until check-in. Telehealth visits until the check moves them on. */
 export const canVerifyEligibility = (status: AppointmentStatus, isTelehealth: boolean) =>
-  isTelehealth && (status === "PENDING_ELIGIBILITY" || status === "SCHEDULED");
+  isTelehealth ? status === "PENDING_ELIGIBILITY" || status === "SCHEDULED" : canCheckIn(status, isTelehealth);
 
-/** Telehealth visits pay by link instead. */
-export const canCollectFor = (status: AppointmentStatus, isTelehealth: boolean) =>
-  !isTelehealth && editMode(status) !== null;
+/** Nurses may check telehealth visits only. */
+export const mayVerify = (access: ScheduleAccess, isTelehealth = true) =>
+  access.canVerify || (isTelehealth && access.canVerifyTelehealth);
+
+/** Until the end of the day at checkout. Telehealth visits pay by link instead. */
+export const canCollectFor = (status: AppointmentStatus, isTelehealth: boolean, isToday: boolean) =>
+  !isTelehealth && (editMode(status) !== null || (status === "COMPLETED" && isToday));
 
 /** Telehealth visits only (database rule). */
 export const TELEHEALTH_PRE_VISIT: AppointmentStatus[] = ["PENDING_ELIGIBILITY", "AWAITING_PAYMENT"];
@@ -179,6 +202,16 @@ export type RoomChoice = { id: string; name: string; roomType: RoomType; occupie
 /** `path` holds the secret token, so it is null for staff who may not share the link. */
 export type PaymentLink = { path: string | null; amountCents: number; expiresAt: string | null; isExpired: boolean };
 
+export type EligibilityCheck = {
+  checkedAt: string;
+  checkedBy: string;
+  expectedCopayCents: number | null;
+  /** The sandbox answer's trace number. Null for a manual check. */
+  sandboxTrace: string | null;
+};
+
+export type VisitReadiness = { pastBalanceCents: number; missingCard: boolean; priorAuthPending: boolean };
+
 export type AppointmentItem = {
   id: string;
   startTime: string;
@@ -194,22 +227,34 @@ export type AppointmentItem = {
   isTelehealth: boolean;
   roomId: string | null;
   roomNumber: string | null;
-  /** Everything paid for this visit so far. */
+  /** Everything paid at this visit so far, including older balances. */
   paidCents: number;
+  /** What is left of the expected copay. 0 when nothing is due, or the user may not see it. */
+  copayDueCents: number;
   /** The unpaid telehealth payment link. */
   paymentLink: PaymentLink | null;
   status: AppointmentStatus;
   checkedInAt: string | null;
+  /** When it reached its current status. */
+  statusChangedAt: string | null;
   eligibilityStatus: EligibilityStatus | null;
+  eligibility: EligibilityCheck | null;
+  readiness: VisitReadiness;
   cancellationReason: string | null;
   updatedAt: string;
-  patient: { id: string; name: string; mrn: string; age: string };
+  /** Whether the visit is today at its own location. */
+  isToday: boolean;
+  patient: PatientChoice;
   provider: Option;
   location: LocationOption;
   outsideHours: boolean;
   hasNote: boolean;
   /** The linked note, only when this user may open it. */
   noteId: string | null;
+  isNoteSigned: boolean;
+  /** The two handouts, only when this user may open them. */
+  summaryHref: string | null;
+  receiptHref: string | null;
 };
 
 export type HoursItem = { id: string; providerId: string; provider: string; location: string; start: string; end: string };
@@ -231,6 +276,18 @@ export type ScheduleDay = {
   hours: HoursItem[];
   shifts: WeeklyShift[];
   rooms: RoomOption[];
+  /** The rooms right now. Null on any day but today. */
+  board: RoomCard[] | null;
+  loadedAt: string;
+};
+
+/** A room and everyone in it, whichever day or provider the list shows. */
+export type RoomCard = {
+  id: string;
+  name: string;
+  roomType: RoomType;
+  location: Option;
+  visits: { id: string; patient: string; provider: string; status: AppointmentStatus; since: string | null }[];
 };
 
 /** Fresh data after a save. `savedDate` is the day the saved appointment is on. */
@@ -244,8 +301,12 @@ export type ScheduleAccess = {
   canManage: boolean;
   /** Clear a patient at the front desk and check them in. */
   canCheckIn: boolean;
-  /** Room patients and check telehealth eligibility. */
+  /** Room patients. */
   canRoom: boolean;
+  /** Check eligibility and set the expected copay. */
+  canVerify: boolean;
+  /** The same, for telehealth visits only. */
+  canVerifyTelehealth: boolean;
   /** Take front-desk payments. */
   canCollect: boolean;
   /** Copy and withdraw payment links. */
@@ -255,7 +316,30 @@ export type ScheduleAccess = {
   canOpenChart: boolean;
   canViewNotes: boolean;
   canEditNotes: boolean;
+  /** Open After-Visit Summaries. */
+  canPrintSummary: boolean;
+  canViewBilling: boolean;
 };
+
+// ─── Wait timers ────────────────────────────────────────────
+
+const TIMED: AppointmentStatus[] = ["CHECKED_IN", "IN_ROOM", "READY_FOR_PROVIDER", "WITH_PROVIDER", "NEEDS_PROCEDURE"];
+export const WAIT_AMBER_MINUTES = 15;
+export const WAIT_RED_MINUTES = 25;
+
+/** When the current step began, for visits with a timer. */
+export function waitingSince(visit: { status: AppointmentStatus; checkedInAt: string | null; statusChangedAt: string | null }) {
+  if (!TIMED.includes(visit.status)) return null;
+  // Undoing a room returns the patient to the lobby, where they have waited since check-in.
+  return visit.status === "CHECKED_IN" ? visit.checkedInAt : (visit.statusChangedAt ?? visit.checkedInAt);
+}
+
+/** Minutes as "12m", "1h 5m" or "2d". */
+export function formatElapsed(minutes: number): string {
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${Math.floor(minutes / (24 * 60))}d`;
+}
 
 // ─── Dates and times ────────────────────────────────────────
 

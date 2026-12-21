@@ -22,7 +22,6 @@ export type CollectInput = {
 };
 
 export type CheckInInput = {
-  eligibility: EligibilityStatus;
   /** Today's copay, or a self-pay patient's deposit. 0 when nothing was collected. */
   copayCents: number;
   balance: { claimId: string; amountCents: number } | null;
@@ -66,16 +65,20 @@ function checkEligibility(formData: FormData, errors: ClinicalErrors): Eligibili
 }
 
 /** An amount that may be $0. An empty box is refused, so nothing is skipped by accident. */
-function checkAmountOrZero(name: string, formData: FormData, errors: ClinicalErrors): number {
+function checkAmountOrZero(
+  name: string,
+  formData: FormData,
+  errors: ClinicalErrors,
+  empty = "Enter an amount, or 0 if nothing was collected.",
+): number {
   const cents = parseCents(formData.get(name));
-  if (cents === null) errors[name] = "Enter an amount, or 0 if nothing was collected.";
+  if (cents === null) errors[name] = empty;
   else if (cents > MAX_PAYMENT_CENTS) errors[name] = `Enter ${formatCents(MAX_PAYMENT_CENTS)} or less.`;
   return cents ?? 0;
 }
 
 export function parseCheckIn(formData: FormData): Parsed<CheckInInput> {
   const errors: ClinicalErrors = {};
-  const eligibility = checkEligibility(formData, errors);
   const copayCents = checkAmountOrZero("copay", formData, errors);
   // The balance box is there only when the patient owes something.
   const balanceCents = formData.has("balance") ? checkAmountOrZero("balance", formData, errors) : 0;
@@ -89,7 +92,6 @@ export function parseCheckIn(formData: FormData): Parsed<CheckInInput> {
   return {
     ok: true,
     input: {
-      eligibility,
       copayCents,
       balance: balanceCents > 0 && claimId ? { claimId, amountCents: balanceCents } : null,
       paymentMethod: collected ? paymentMethod : null,
@@ -114,12 +116,25 @@ export function parseCollect(formData: FormData): Parsed<CollectInput> {
   return { ok: true, input: { requestId, paymentType, paymentMethod, amountCents, externalReference, claimId } };
 }
 
-/** What the patient owes before a telehealth visit. 0 means nothing is due. */
-export function parseEligibility(formData: FormData): Parsed<{ eligibility: EligibilityStatus; amountCents: number }> {
+export type EligibilityInput = {
+  eligibility: EligibilityStatus;
+  /** What the patient is expected to pay. 0 means nothing is due. */
+  copayCents: number;
+  notes: string | null;
+  /** The sandbox answer being applied. Null for a manual check. */
+  traceNumber: string | null;
+};
+
+export function parseEligibility(formData: FormData): Parsed<EligibilityInput> {
   const errors: ClinicalErrors = {};
-  const eligibility = checkEligibility(formData, errors);
-  const due = formData.get("due");
-  if (due !== "amount" && due !== "nothing") errors.due = "Choose whether anything is due.";
-  const amountCents = due === "amount" ? checkAmount(formData.get("amount"), errors) : 0;
-  return Object.keys(errors).length > 0 ? { ok: false, errors } : { ok: true, input: { eligibility, amountCents } };
+  const trace = formData.get("traceNumber");
+  const traceNumber = typeof trace === "string" && trace !== "" ? trace : null;
+  const eligibility = traceNumber ? "VERIFIED" : checkEligibility(formData, errors);
+  const copayCents = checkAmountOrZero("copay", formData, errors, "Enter an amount, or 0 if nothing is due.");
+  const notes = line(formData.get("notes"));
+  if (notes && notes.length > 500) errors.notes = "Notes must be 500 characters or fewer.";
+  else if (notes && hasCardNumber(notes)) errors.notes = "This looks like a card number. Remove it from the notes.";
+  return Object.keys(errors).length > 0
+    ? { ok: false, errors }
+    : { ok: true, input: { eligibility, copayCents, notes, traceNumber } };
 }

@@ -3,7 +3,7 @@
 import "server-only";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { addDays, IN_CLINIC, intakeStart, needsRoom } from "./appointment-format";
-import { getScheduleAccess, listScheduleLocations, VIEW_SCHEDULE } from "./appointments";
+import { getScheduleAccess, listScheduleLocations, loadRoomBoard, VIEW_SCHEDULE } from "./appointments";
 import { recordAuditLog } from "./audit";
 import { getEffectivePermissions, type Session } from "./auth";
 import { localDateTimeIn, zonedTimeToUtc } from "./clinical-input";
@@ -55,7 +55,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
     },
   );
   const name = { select: { firstName: true, lastName: true } };
-  const [tasks, visits, rooms] = await Promise.all([
+  const [tasks, visits, board] = await Promise.all([
     prisma.encounterTask.findMany({
       where: {
         organizationId,
@@ -109,6 +109,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
             roomId: true,
             roomNumber: true,
             checkedInAt: true,
+            statusChangedAt: true,
             updatedAt: true,
             locationId: true,
             provider: name,
@@ -116,10 +117,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
           },
         })
       : null,
-    prisma.clinicRoom.findMany({
-      where: { organizationId, locationId: { in: ids }, isActive: true, deletedAt: null },
-      select: { id: true, locationId: true },
-    }),
+    permissions.has(VIEW_SCHEDULE) ? loadRoomBoard(organizationId, ids) : null,
   ]);
 
   // Only patients still in intake need the check.
@@ -140,7 +138,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
     locations: locations
       .filter(({ id, isOpen }) => isOpen || visits?.some((visit) => visit.locationId === id))
       .map(({ id, name, isTelehealth }) => ({ id, name, isTelehealth })),
-    rooms,
+    board,
     tasks: tasks.map(({ createdAt, orderedBy, assignedNurse, patient, encounter, ...task }) => {
       const visit = encounter.appointment?.deletedAt === null ? encounter.appointment : null;
       const location = byId.get(visit?.locationId ?? encounter.locationId)!;
@@ -157,7 +155,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
       };
     }),
     visits:
-      visits?.map(({ locationId, startTime, checkedInAt, updatedAt, patient, provider, ...visit }) => {
+      visits?.map(({ locationId, startTime, checkedInAt, statusChangedAt, updatedAt, patient, provider, ...visit }) => {
         const { timeZone: zone, id, name, isTelehealth } = byId.get(locationId)!;
         return {
           ...visit,
@@ -168,6 +166,7 @@ export async function loadNurseStation({ userId, organizationId }: Session): Pro
           otherDay: otherDay(startTime, zone),
           isTelehealth: visit.visitType === "TELEHEALTH" || isTelehealth,
           checkedInAt: checkedInAt?.toISOString() ?? null,
+          statusChangedAt: statusChangedAt?.toISOString() ?? null,
           hasVitals: checkedInAt !== null && (lastVitals.get(patient.id) ?? new Date(0)) >= intakeStart(checkedInAt),
           updatedAt: updatedAt.toISOString(),
           patient: {

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { canCheckIn, formatTime } from "@/src/lib/appointment-format";
+import { canCheckIn, formatTime, TONES, waitingSince } from "@/src/lib/appointment-format";
 import { formatCents, formatVisitDate } from "@/src/lib/billing-format";
 import type { DashboardData } from "@/src/lib/dashboard";
 import { AUTH_STATUS_CLASS, AUTH_STATUS_LABELS, CATEGORY_CLASS, CATEGORY_LABELS } from "@/src/lib/document-format";
@@ -8,6 +8,7 @@ import { formatDate } from "@/src/lib/patient-format";
 import { Badge, ClinicalCard, EmptyState } from "../clinical/ui";
 import { StatusPill } from "../schedule/status-pill";
 import { TelehealthBadge } from "../schedule/telehealth-badge";
+import { WaitTimer } from "../schedule/wait-timer";
 
 const LINK = "font-medium text-teal-800 hover:underline";
 
@@ -83,6 +84,11 @@ const SEVERITY = {
   normal: null,
 };
 
+function VisitTimer({ visit, loadedAt }: { visit: Parameters<typeof waitingSince>[0]; loadedAt: string }) {
+  const since = waitingSince(visit);
+  return since && <WaitTimer since={since} checkedInAt={visit.checkedInAt} loadedAt={loadedAt} />;
+}
+
 export function Workqueues({ data }: { data: DashboardData }) {
   const { schedule, labs, draftNotes, priorAuths, documents, billing, canOpenChart } = data;
   return (
@@ -114,8 +120,9 @@ export function Workqueues({ data }: { data: DashboardData }) {
                       <span className="flex flex-wrap items-center gap-1.5">
                         {visit.isTelehealth && <TelehealthBadge />}
                         {canCheckIn(visit.status, visit.isTelehealth) && (
-                          <Badge className="border border-slate-300 text-slate-700">Standby</Badge>
+                          <Badge className={TONES.slate}>Standby</Badge>
                         )}
+                        <VisitTimer visit={visit} loadedAt={data.loadedAt} />
                         <StatusPill status={visit.status} />
                       </span>
                     </div>

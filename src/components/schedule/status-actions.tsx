@@ -10,6 +10,7 @@ import {
   canVerifyEligibility,
   editMode,
   isRoomingStep,
+  mayVerify,
   nextStep,
   previousStatus,
   type ScheduleAccess,
@@ -76,12 +77,18 @@ export function StatusActions({
           With Provider
         </SmallButton>
       )}
-      {canRoom && canVerifyEligibility(status, isTelehealth) && (
-        <button type="button" disabled={disabled} onClick={onVerify} className={MAIN_BUTTON}>
-          Verify Eligibility & Set Copay
-        </button>
-      )}
-      {canCollect && canCollectFor(status, isTelehealth) && (
+      {mayVerify(access, isTelehealth) &&
+        canVerifyEligibility(status, isTelehealth) &&
+        (standby ? (
+          <SmallButton disabled={disabled} onClick={onVerify}>
+            Verify Eligibility & Copay
+          </SmallButton>
+        ) : (
+          <button type="button" disabled={disabled} onClick={onVerify} className={MAIN_BUTTON}>
+            Verify Eligibility & Copay
+          </button>
+        ))}
+      {canCollect && canCollectFor(status, isTelehealth, appointment.isToday) && (
         <SmallButton disabled={disabled} onClick={onCollect}>
           Collect Payment
         </SmallButton>

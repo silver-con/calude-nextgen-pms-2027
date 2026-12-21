@@ -7,7 +7,7 @@ import type {
   TaskPriority,
   VisitType,
 } from "@/app/generated/prisma/enums";
-import type { LocationOption } from "./appointment-format";
+import type { LocationOption, RoomCard } from "./appointment-format";
 
 /** Any one of these opens the Nurse Station. */
 export const NURSE_STATION_PERMISSIONS = ["clinical.record", "tasks.complete"] as const;
@@ -85,6 +85,7 @@ export type NurseVisit = {
   /** Null until the patient is in it. */
   roomNumber: string | null;
   checkedInAt: string | null;
+  statusChangedAt: string | null;
   /** Any vitals taken since check-in. */
   hasVitals: boolean;
   updatedAt: string;
@@ -111,7 +112,8 @@ export type NurseStation = {
   tasks: NurseTask[];
   /** Null when the user may not see the schedule. */
   visits: NurseVisit[] | null;
-  rooms: { id: string; locationId: string }[];
+  /** Every active room and who is in it. Null when the user may not see the schedule. */
+  board: RoomCard[] | null;
 };
 
 export type NurseAccess = { canComplete: boolean; canRoom: boolean; canManage: boolean; canOpenChart: boolean };

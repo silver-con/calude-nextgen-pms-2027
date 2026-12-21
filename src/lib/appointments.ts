@@ -3,7 +3,7 @@
 // AuditLog row. The database blocks double-booking (exclusion constraints);
 // this file turns that into a plain message.
 import "server-only";
-import type { Appointment, Prisma } from "@/app/generated/prisma/client";
+import { type Appointment, Prisma } from "@/app/generated/prisma/client";
 import {
   addDays,
   type AppointmentItem,
@@ -22,6 +22,7 @@ import {
   nextStep,
   previousStatus,
   ROOMED,
+  type RoomCard,
   type RoomChoice,
   type SavedDay,
   type ScheduleAccess,
@@ -34,20 +35,25 @@ import {
 import type { BookingInput, DetailsInput, RescheduleInput, SlotInput } from "./appointment-input";
 import { recordAuditLog } from "./audit";
 import { ForbiddenError, getEffectivePermissions, isDevAuthBypassEnabled, type Session } from "./auth";
-import { audit, ClinicalInputError, diff, withPatientLock } from "./clinical";
+import { audit, ClinicalInputError, diff, RECORD_CLINICAL, withPatientLock } from "./clinical";
 import { localDateTimeIn, zonedTimeToUtc } from "./clinical-input";
 import { type LocationAccess, canUseLocation, getLocationAccess } from "./location-access";
 import { checkHeader, createDraft, getNoteAccess } from "./encounters";
-import { formatAge, todayIn } from "./patient-format";
+import { formatAge, formatDate, todayIn } from "./patient-format";
 import { getOrganizationTimezone, VIEW_PATIENTS } from "./patients";
-import { paymentPath } from "./payment-format";
+import { type EligibilityResponse, paymentPath } from "./payment-format";
 import { movePaymentLinks, withdrawPaymentLinks } from "./payment-links";
 import { type DbClient, prisma } from "./prisma";
+import { loadReadiness } from "./visit-readiness";
 
 export const VIEW_SCHEDULE = "schedule.view";
 export const MANAGE_SCHEDULE = "schedule.manage";
 export const MANAGE_ROOMING = "rooming.manage";
 export const COLLECT_PAYMENTS = "payments.collect";
+/** Opens printed After-Visit Summaries without soap.view. */
+export const PRINT_SUMMARY = "summary.print";
+/** The same as VIEW_BILLING in billing.ts, which imports this file. */
+const VIEW_CLAIMS = "billing.view";
 
 const RESOURCE = "Appointment";
 const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -68,14 +74,21 @@ export function getScheduleAccess(permissions: ReadonlySet<string>): ScheduleAcc
     canManage,
     canCheckIn: canManage && canCollect,
     canRoom,
+    canVerify: canManage || canCollect,
+    canVerifyTelehealth: canRoom || canCollect || (canView && permissions.has(RECORD_CLINICAL)),
     canCollect,
     canShareLinks: canRoom || canCollect,
     canSimulatePayment: isDevAuthBypassEnabled() && (canRoom || canCollect),
     canOpenChart: permissions.has(VIEW_PATIENTS),
     canViewNotes: notes.canView,
     canEditNotes: notes.canEdit,
+    canPrintSummary: canPrintSummary(permissions),
+    canViewBilling: permissions.has(VIEW_CLAIMS),
   };
 }
+
+export const canPrintSummary = (permissions: ReadonlySet<string>) =>
+  permissions.has(VIEW_PATIENTS) && (getNoteAccess(permissions).canView || permissions.has(PRINT_SUMMARY));
 
 // ─── Loading ────────────────────────────────────────────────
 
@@ -124,6 +137,36 @@ function isOutsideHours(rules: Rule[], slot: SlotInput): boolean {
 
 const liveRules = (organizationId: string) => ({ organizationId, isActive: true, deletedAt: null });
 
+/** Every active room at these locations and who is in it now, on any day. */
+export async function loadRoomBoard(organizationId: string, locationIds: string[]): Promise<RoomCard[]> {
+  const name = { select: { firstName: true, lastName: true } };
+  const rooms = await prisma.clinicRoom.findMany({
+    where: { organizationId, locationId: { in: locationIds }, isActive: true, deletedAt: null },
+    orderBy: [{ location: { name: "asc" } }, { name: "asc" }, { id: "asc" }],
+    select: {
+      id: true,
+      name: true,
+      roomType: true,
+      location: { select: { id: true, name: true } },
+      appointments: {
+        where: { organizationId, deletedAt: null, status: { in: ROOMED } },
+        orderBy: [{ startTime: "asc" }, { id: "asc" }],
+        select: { id: true, status: true, roomedAt: true, checkedInAt: true, patient: name, provider: name },
+      },
+    },
+  });
+  return rooms.map(({ appointments, ...room }) => ({
+    ...room,
+    visits: appointments.map(({ id, status, roomedAt, checkedInAt, patient, provider }) => ({
+      id,
+      status,
+      patient: personName(patient),
+      provider: personName(provider),
+      since: (roomedAt ?? checkedInAt)?.toISOString() ?? null,
+    })),
+  }));
+}
+
 /** One day's appointments and clinic hours. Records nothing: openSchedule records the VIEW. */
 async function loadDay(
   organizationId: string,
@@ -149,18 +192,31 @@ async function loadDay(
     },
   }));
   const name = { select: { id: true, firstName: true, lastName: true } };
-  const [rows, rules, rooms] = await Promise.all([
+  const isToday = date === todayIn(await getOrganizationTimezone(organizationId));
+  const [rows, rules, rooms, board] = await Promise.all([
     prisma.appointment.findMany({
       where: { organizationId, deletedAt: null, providerId: providerId || undefined, OR: windows },
       orderBy: [{ startTime: "asc" }, { id: "asc" }],
       include: {
         patient: { select: { id: true, firstName: true, lastName: true, mrn: true, dateOfBirth: true } },
         provider: name,
-        encounter: { select: { id: true, status: true, deletedAt: true } },
+        eligibilityCheckedBy: name,
+        encounter: {
+          select: {
+            id: true,
+            status: true,
+            deletedAt: true,
+            superbills: {
+              where: { organizationId, deletedAt: null, status: { not: "VOID" } },
+              take: 1,
+              select: { id: true },
+            },
+          },
+        },
         payments: {
           where: { organizationId, deletedAt: null, status: { in: ["PAID", "PENDING_LINK", "FAILED"] } },
           orderBy: { createdAt: "desc" },
-          select: { status: true, amountCents: true, paymentLinkToken: true, paymentLinkExpiresAt: true },
+          select: { status: true, paymentType: true, amountCents: true, paymentLinkToken: true, paymentLinkExpiresAt: true },
         },
       },
     }),
@@ -179,7 +235,10 @@ async function loadDay(
       orderBy: [{ name: "asc" }, { id: "asc" }],
       select: { id: true, locationId: true, name: true },
     }),
+    // Whatever the provider filter, so a room in use never looks free.
+    isToday ? loadRoomBoard(organizationId, [...locationById.keys()]) : null,
   ]);
+  const readiness = await loadReadiness(organizationId, rows, access);
 
   const appointments = rows.map((row): AppointmentItem => {
     const location = locationById.get(row.locationId)!;
@@ -189,6 +248,13 @@ async function loadDay(
     const link = row.payments.find(({ status }) => status !== "PAID");
     const canOpenNote =
       note !== null && !note.deletedAt && access.canViewNotes && (note.status !== "DRAFT" || access.canEditNotes);
+    const isNoteSigned = note !== null && !note.deletedAt && note.status !== "DRAFT";
+    const claimId = note?.superbills[0]?.id;
+    const paid = (payments: typeof row.payments) =>
+      payments.reduce((sum, { status, amountCents }) => sum + (status === "PAID" ? amountCents : 0), 0);
+    // Money for an older balance doesn't pay today's copay.
+    const paidToday = paid(row.payments.filter(({ paymentType }) => paymentType !== "PREVIOUS_BALANCE"));
+    const payload = row.eligibilityPayload as EligibilityResponse | null;
     return {
       id: row.id,
       startTime: row.startTime.toISOString(),
@@ -202,7 +268,8 @@ async function loadDay(
       isTelehealth: row.visitType === "TELEHEALTH" || location.isTelehealth,
       roomId: row.roomId,
       roomNumber: row.roomNumber,
-      paidCents: row.payments.reduce((sum, { status, amountCents }) => sum + (status === "PAID" ? amountCents : 0), 0),
+      paidCents: paid(row.payments),
+      copayDueCents: access.canVerify ? Math.max((row.expectedCopayCents ?? 0) - paidToday, 0) : 0,
       paymentLink: link
         ? {
             path: access.canShareLinks && link.paymentLinkToken ? paymentPath(link.paymentLinkToken) : null,
@@ -213,13 +280,26 @@ async function loadDay(
         : null,
       status: row.status,
       checkedInAt: row.checkedInAt?.toISOString() ?? null,
+      statusChangedAt: row.statusChangedAt?.toISOString() ?? null,
       eligibilityStatus: row.eligibilityStatus,
+      eligibility:
+        row.eligibilityCheckedAt && row.eligibilityCheckedBy
+          ? {
+              checkedAt: row.eligibilityCheckedAt.toISOString(),
+              checkedBy: personName(row.eligibilityCheckedBy),
+              expectedCopayCents: row.expectedCopayCents,
+              sandboxTrace: payload?.traceNumber ?? null,
+            }
+          : null,
+      readiness: readiness.get(row.id)!,
       cancellationReason: row.cancellationReason,
       updatedAt: row.updatedAt.toISOString(),
+      isToday: localDate === todayIn(timeZone),
       patient: {
         id: row.patient.id,
         name: personName(row.patient),
         mrn: row.patient.mrn,
+        dob: formatDate(row.patient.dateOfBirth),
         age: formatAge(row.patient.dateOfBirth, todayIn(timeZone)),
       },
       provider: { id: row.provider.id, name: personName(row.provider) },
@@ -236,6 +316,10 @@ async function loadDay(
         }),
       hasNote: note !== null,
       noteId: canOpenNote ? note.id : null,
+      isNoteSigned,
+      summaryHref:
+        isNoteSigned && access.canPrintSummary ? `/patients/${row.patientId}/encounters/${note.id}/print` : null,
+      receiptHref: access.canViewBilling && claimId ? `/billing/${claimId}/print` : null,
     };
   });
 
@@ -266,7 +350,7 @@ async function loadDay(
       start: rule.startTimeLocal,
       end: rule.endTimeLocal,
     }));
-  return { date, appointments, hours, shifts, rooms };
+  return { date, appointments, hours, shifts, rooms, board, loadedAt: new Date().toISOString() };
 }
 
 /** Loads a day for the page and records the HIPAA VIEW entry for it. */
@@ -412,9 +496,10 @@ async function withOverlapCheck<T>(target: () => Overlap | null, save: () => Pro
 // ─── Saving ─────────────────────────────────────────────────
 
 /** Reads permissions inside the transaction, so a revoked permission stops the save. */
-export async function requireScheduleAccess(tx: Tx, session: Session, allowed: (access: ScheduleAccess) => boolean) {
-  const permissions = await getEffectivePermissions(session.userId, session.organizationId, tx);
-  if (!allowed(getScheduleAccess(permissions))) throw new ForbiddenError(MANAGE_SCHEDULE);
+async function requireScheduleAccess(tx: Tx, session: Session, allowed: (access: ScheduleAccess) => boolean) {
+  const access = getScheduleAccess(await getEffectivePermissions(session.userId, session.organizationId, tx));
+  if (!allowed(access)) throw new ForbiddenError(MANAGE_SCHEDULE);
+  return access;
 }
 const requireManage = (tx: Tx, session: Session) => requireScheduleAccess(tx, session, ({ canManage }) => canManage);
 
@@ -457,6 +542,25 @@ export async function lockAppointment(tx: Tx, session: Session, id: string): Pro
     throw new ClinicalInputError("This appointment is at a location you don't have access to.");
   }
   return current;
+}
+
+/** Locks the visit for a save by staff who pass `allowed`. */
+export function changeVisit<T>(
+  session: Session,
+  id: string,
+  allowed: (access: ScheduleAccess) => boolean,
+  work: (tx: Tx, visit: Appointment, isTelehealth: boolean, access: ScheduleAccess) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    const access = await requireScheduleAccess(tx, session, allowed);
+    const visit = await lockAppointment(tx, session, id);
+    return work(tx, visit, await isTelehealthVisit(tx, session.organizationId, visit), access);
+  });
+}
+
+export async function visitTimeZone(tx: Tx, { organizationId, locationId }: Appointment): Promise<string> {
+  const location = await tx.clinicLocation.findFirst({ where: { organizationId, id: locationId }, select: { timezone: true } });
+  return location?.timezone ?? getOrganizationTimezone(organizationId);
 }
 
 // ─── Rooms ──────────────────────────────────────────────────
@@ -519,6 +623,9 @@ type AuditedFields = Pick<
   | "eligibilityStatus"
   | "eligibilityCheckedAt"
   | "eligibilityCheckedByUserId"
+  | "expectedCopayCents"
+  | "eligibilityNotes"
+  | "eligibilityPayload"
   | "encounterId"
 >;
 
@@ -538,6 +645,9 @@ const snapshot = (row: AuditedFields) => ({
   eligibilityStatus: row.eligibilityStatus,
   eligibilityCheckedAt: row.eligibilityCheckedAt?.toISOString() ?? null,
   eligibilityCheckedByUserId: row.eligibilityCheckedByUserId,
+  expectedCopayCents: row.expectedCopayCents,
+  eligibilityNotes: row.eligibilityNotes,
+  eligibilityPayload: row.eligibilityPayload as Prisma.InputJsonValue | null,
   encounterId: row.encounterId,
 });
 
@@ -546,6 +656,9 @@ export const NO_ELIGIBILITY = {
   eligibilityStatus: null,
   eligibilityCheckedAt: null,
   eligibilityCheckedByUserId: null,
+  expectedCopayCents: null,
+  eligibilityNotes: null,
+  eligibilityPayload: null,
 } satisfies Partial<AuditedFields>;
 
 /** Saves only what changed, with its UPDATE entry. Saving no change records nothing. */
@@ -553,7 +666,14 @@ export async function applyChange(tx: Tx, session: Session, current: Appointment
   const { organizationId } = session;
   const { keys, changes } = diff(snapshot(current), snapshot({ ...current, ...data }));
   if (keys.length === 0) return;
-  await tx.appointment.update({ where: { organizationId_id: { organizationId, id: current.id } }, data });
+  const { eligibilityPayload, ...fields } = data;
+  await tx.appointment.update({
+    where: { organizationId_id: { organizationId, id: current.id } },
+    data: {
+      ...fields,
+      ...(eligibilityPayload === undefined ? {} : { eligibilityPayload: eligibilityPayload ?? Prisma.DbNull }),
+    },
+  });
   await audit(tx, session, "UPDATE", RESOURCE, current.id, changes);
 }
 
@@ -638,6 +758,9 @@ export async function rescheduleAppointment(
         // Each kind of visit starts at its own first step.
         if (TELEHEALTH_PRE_VISIT.includes(status) && !isTelehealth) status = "SCHEDULED";
         else if (isTelehealth && !wasTelehealth) status = "PENDING_ELIGIBILITY";
+        // Coverage can change between days. A telehealth visit's check is tied to its payment link.
+        const wasOn = localDateTimeIn(await visitTimeZone(tx, current), current.startTime).slice(0, 10);
+        const movedDay = !isTelehealth && wasOn !== input.date;
         const room = await resolveRoom(
           tx,
           organizationId,
@@ -650,7 +773,7 @@ export async function rescheduleAppointment(
           status,
           startTime,
           endTime,
-          ...(isTelehealth === wasTelehealth ? {} : NO_ELIGIBILITY),
+          ...(isTelehealth !== wasTelehealth || movedDay ? NO_ELIGIBILITY : {}),
         });
         await movePaymentLinks(tx, session, id, startTime);
         return { savedDate: input.date, notice: "Appointment updated." };
@@ -746,8 +869,9 @@ function statusUpdate(
       if (status === "CHECKED_IN" && current.encounterId) {
         throw new ClinicalInputError("This check-in can't be undone because a SOAP note is linked to the visit.");
       }
-      // The front desk clears the patient again at the next check-in.
-      const uncleared = to === "SCHEDULED" || to === "PENDING_ELIGIBILITY" || (to === "CONFIRMED" && !isTelehealth);
+      // A restored visit is cleared again. Undoing one step in clinic keeps the check.
+      const restored = status === "CANCELLED" || status === "NO_SHOW";
+      const uncleared = to === "PENDING_ELIGIBILITY" || (restored && to === "SCHEDULED");
       return {
         status: to,
         cancellationReason: null,

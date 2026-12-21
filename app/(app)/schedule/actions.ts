@@ -4,15 +4,17 @@
 // transaction. Actions return the day's fresh data instead of re-rendering the
 // page, so a save never records an extra VIEW.
 import { headers } from "next/headers";
-import type {
-  EditMode,
-  PatientChoice,
-  RoomChoice,
-  SavedDay,
-  ScheduleAccess,
-  ScheduleQuery,
-  SlotWarnings,
-  StatusChange,
+import {
+  type EditMode,
+  mayVerify,
+  type PatientChoice,
+  type RoomChoice,
+  type SavedDay,
+  type ScheduleAccess,
+  type ScheduleDay,
+  type ScheduleQuery,
+  type SlotWarnings,
+  type StatusChange,
 } from "@/src/lib/appointment-format";
 import {
   asUuid,
@@ -39,25 +41,26 @@ import {
 import { ForbiddenError, getCurrentSession, getEffectivePermissions, type Session } from "@/src/lib/auth";
 import { ClinicalInputError } from "@/src/lib/clinical";
 import type { ActionResult, ClinicalErrors } from "@/src/lib/clinical-format";
+import { checkWithSandbox, getEligibilityInfo, saveEligibility } from "@/src/lib/eligibility";
 import {
   checkInVisit,
   collectPayment,
   getCheckInInfo,
   getOpenBalances,
   getSimulatedPayment,
-  verifyEligibility,
   withdrawLink,
 } from "@/src/lib/front-desk-payments";
 import { formatCents } from "@/src/lib/billing-format";
 import { todayIn } from "@/src/lib/patient-format";
 import { findPatientChoices, getOrganizationTimezone } from "@/src/lib/patients";
-import type { CheckInInfo, OpenBalance } from "@/src/lib/payment-format";
+import type { CheckInInfo, EligibilityInfo, EligibilityResponse, OpenBalance } from "@/src/lib/payment-format";
 import { parseCheckIn, parseCollect, parseEligibility } from "@/src/lib/payment-input";
 import { getWebhookSecret, SIGNATURE_HEADER, signWebhook } from "@/src/lib/payment-webhook";
 
 const NO_MANAGE = "You don't have permission to change the schedule.";
 const NO_CHECK_IN = "Checking a patient in needs permission to manage the schedule and to take payments.";
-const NO_ROOMING = "You don't have permission to room patients or check eligibility.";
+const NO_ROOMING = "You don't have permission to room patients.";
+const NO_ELIGIBILITY_CHECK = "You don't have permission to check eligibility.";
 const NO_PAYMENTS = "You don't have permission to take payments.";
 const NO_LINKS = "You don't have permission to manage payment links.";
 const NO_NOTES = "You don't have permission to write visit notes.";
@@ -100,6 +103,18 @@ const withRooming = <T>(run: (session: Session) => Promise<ActionResult<T>>) =>
 /** The browser sends back the day and filters it is showing. */
 async function shownDay(session: Session, query: ScheduleQuery) {
   return parseScheduleQuery(query ?? {}, todayIn(await getOrganizationTimezone(session.organizationId)));
+}
+
+/** A timed update of the day on screen. Not a new VIEW: the user already has it open. */
+export async function refreshScheduleAction(query: ScheduleQuery): Promise<ActionResult<ScheduleDay>> {
+  return withAccess(
+    () => true,
+    "You don't have permission to view the schedule.",
+    async (session) => {
+      const shown = await shownDay(session, query);
+      return { ok: true, data: (await reloadDay(session, shown, shown.date)).day };
+    },
+  );
 }
 
 export async function bookAppointmentAction(
@@ -275,19 +290,38 @@ export async function collectPaymentAction(
   );
 }
 
-export async function verifyEligibilityAction(
+// ─── Eligibility ────────────────────────────────────────────
+
+const withVerifier = <T>(run: (session: Session) => Promise<ActionResult<T>>) =>
+  // Nurses may check telehealth visits only: each call checks which kind this is.
+  withAccess((access) => mayVerify(access), NO_ELIGIBILITY_CHECK, run);
+
+export async function loadEligibilityAction(id: string): Promise<ActionResult<EligibilityInfo>> {
+  return withVerifier(async (session) => ({ ok: true, data: await getEligibilityInfo(session, String(id)) }));
+}
+
+/** Runs the simulated EDI 270/271 check. Nothing is saved until staff apply it. */
+export async function runSandboxCheckAction(id: string): Promise<ActionResult<EligibilityResponse>> {
+  return withVerifier(async (session) => ({ ok: true, data: await checkWithSandbox(session, String(id)) }));
+}
+
+export async function saveEligibilityAction(
   query: ScheduleQuery,
   id: string,
   expectedUpdatedAt: string,
   formData: FormData,
 ): Promise<ActionResult<SavedDay>> {
-  return withRooming(async (session) => {
+  return withVerifier(async (session) => {
     const parsed = parseEligibility(formData);
     if (!parsed.ok) return invalid(parsed.errors);
-    const { amountCents } = parsed.input;
-    await verifyEligibility(session, id, expectedUpdatedAt, parsed.input);
+    const { isTelehealth } = await saveEligibility(session, String(id), expectedUpdatedAt, parsed.input);
+    const { copayCents } = parsed.input;
+    const notice = !isTelehealth
+      ? `Eligibility saved. ${copayCents > 0 ? `Expected copay: ${formatCents(copayCents)}.` : "Nothing is due."}`
+      : copayCents === 0
+        ? "Nothing due. The visit is confirmed."
+        : "Payment link created. Copy it and send it to the patient.";
     const shown = await shownDay(session, query);
-    const notice = amountCents === 0 ? "Nothing due. The visit is confirmed." : "Payment link created. Copy it and send it to the patient.";
     return { ok: true, data: await reloadDay(session, shown, shown.date), notice };
   });
 }

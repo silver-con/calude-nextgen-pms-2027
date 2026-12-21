@@ -1,19 +1,16 @@
-import { formatTime, ROOMED } from "@/src/lib/appointment-format";
-import type { NurseStation, NurseVisit } from "@/src/lib/task-format";
+import { formatTime } from "@/src/lib/appointment-format";
+import type { NurseVisit } from "@/src/lib/task-format";
 import { StatusPill } from "../schedule/status-pill";
 
 const BEFORE_ARRIVAL = ["PENDING_ELIGIBILITY", "AWAITING_PAYMENT", "SCHEDULED", "CONFIRMED"];
 
 /** Today's lineup at a glance. Visits left open on other days appear only in the queues. */
-export function StandbyStrip({ visits, rooms }: { visits: NurseVisit[]; rooms: NurseStation["rooms"] }) {
+export function StandbyStrip({ visits }: { visits: NurseVisit[] }) {
   const today = visits.filter(({ otherDay }) => otherDay === null);
-  // Any day: a visit left in a room yesterday still holds it.
-  const used = new Set(visits.filter(({ status }) => ROOMED.includes(status)).map(({ roomId }) => roomId));
-  const facts: [string, React.ReactNode][] = [
+  const facts: [string, number][] = [
     ["Still to arrive", today.filter((visit) => !visit.isTelehealth && BEFORE_ARRIVAL.includes(visit.status)).length],
     ["In waiting room", visits.filter((visit) => !visit.isTelehealth && visit.status === "CHECKED_IN").length],
     ["Telehealth today", today.filter(({ isTelehealth }) => isTelehealth).length],
-    ["Rooms in use", `${rooms.filter(({ id }) => used.has(id)).length} of ${rooms.length}`],
   ];
   return (
     <section aria-labelledby="standby-title" className="rounded-lg border border-slate-200 bg-white px-5 py-3.5">

@@ -5,48 +5,35 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type { Appointment, Prisma } from "@/app/generated/prisma/client";
-import type { EligibilityStatus } from "@/app/generated/prisma/enums";
-import { canCheckIn, canCollectFor, canVerifyEligibility, type ScheduleAccess } from "./appointment-format";
+import { canCheckIn, canCollectFor } from "./appointment-format";
 import {
   applyChange,
+  changeVisit,
   checkCurrent,
   errorText,
-  isTelehealthVisit,
-  lockAppointment,
   NO_ELIGIBILITY,
-  requireScheduleAccess,
+  visitTimeZone,
 } from "./appointments";
 import { recordAuditLog, recordSystemAuditLog } from "./audit";
 import type { Session } from "./auth";
 import { postFrontDeskPayment } from "./billing";
 import { formatCents } from "./billing-format";
 import { audit, ClinicalInputError } from "./clinical";
+import { localDateTimeIn } from "./clinical-input";
+import { requireCoverage, viewPolicies } from "./eligibility";
 import { todayIn } from "./patient-format";
 import { getOrganizationTimezone } from "./patients";
 import type { CheckInInfo, OpenBalance } from "./payment-format";
 import type { CheckInInput, CollectInput } from "./payment-input";
-import { createPaymentLink, withdrawPaymentLinks } from "./payment-links";
+import { withdrawPaymentLinks } from "./payment-links";
 import type { PaymentSucceeded } from "./payment-webhook";
 import { prisma } from "./prisma";
+import { COLLECTABLE, PAST_BALANCE } from "./visit-readiness";
 
 const RESOURCE = "FrontDeskPayment";
 const WEBHOOK_ROLE = "Payment Webhook";
 
 type Tx = Prisma.TransactionClient;
-
-/** Locks the visit for a save by staff who pass `allowed`. */
-function changeVisit<T>(
-  session: Session,
-  id: string,
-  allowed: (access: ScheduleAccess) => boolean,
-  work: (tx: Tx, visit: Awaited<ReturnType<typeof lockAppointment>>, isTelehealth: boolean) => Promise<T>,
-): Promise<T> {
-  return prisma.$transaction(async (tx) => {
-    await requireScheduleAccess(tx, session, allowed);
-    const visit = await lockAppointment(tx, session, id);
-    return work(tx, visit, await isTelehealthVisit(tx, session.organizationId, visit));
-  });
-}
 
 // ─── In-clinic payments ─────────────────────────────────────
 
@@ -54,33 +41,35 @@ const owedByPatient = (organizationId: string, patientId: string) =>
   ({
     organizationId,
     patientId,
-    status: "PATIENT_BALANCE",
+    status: COLLECTABLE,
     balanceDueCents: { gt: 0 },
     deletedAt: null,
   }) satisfies Prisma.SuperbillWhereInput;
 
-/** The patient's earlier claims with a balance they owe, oldest first. Recorded as a VIEW. */
+/** The patient's earlier claims with a balance, oldest first. Recorded as a VIEW. */
 async function loadBalances(tx: Tx, session: Session, patientId: string): Promise<OpenBalance[]> {
   await recordAuditLog({ action: "VIEW", resourceType: "PatientBalance", resourceId: patientId }, { db: tx, session });
   const claims = await tx.superbill.findMany({
-    where: owedByPatient(session.organizationId, patientId),
+    where: { ...owedByPatient(session.organizationId, patientId), status: { in: PAST_BALANCE } },
     orderBy: [{ encounter: { encounterDate: "asc" } }, { id: "asc" }],
-    select: { id: true, claimNumber: true, balanceDueCents: true, encounter: { select: { encounterDate: true } } },
+    select: { id: true, claimNumber: true, status: true, balanceDueCents: true, encounter: { select: { encounterDate: true } } },
   });
   return claims.map((claim) => ({
     claimId: claim.id,
     claimNumber: claim.claimNumber,
     visitDate: claim.encounter.encounterDate.toISOString(),
     balanceDueCents: claim.balanceDueCents,
+    isCollectable: claim.status === COLLECTABLE,
   }));
 }
 
+/** The ones the desk can take money for. */
 export async function getOpenBalances(session: Session, appointmentId: string): Promise<OpenBalance[]> {
   return changeVisit(
     session,
     appointmentId,
     ({ canCollect }) => canCollect,
-    (tx, { patientId }) => loadBalances(tx, session, patientId),
+    async (tx, { patientId }) => (await loadBalances(tx, session, patientId)).filter(({ isCollectable }) => isCollectable),
   );
 }
 
@@ -149,7 +138,9 @@ export async function collectPayment(session: Session, appointmentId: string, in
       // A repeated click: the first one already saved this payment.
       const repeated = { organizationId: session.organizationId, id: requestId, appointmentId };
       if ((await tx.frontDeskPayment.count({ where: repeated })) > 0) return;
-      if (!canCollectFor(visit.status, isTelehealth)) {
+      const timeZone = await visitTimeZone(tx, visit);
+      const isToday = localDateTimeIn(timeZone, visit.startTime).slice(0, 10) === todayIn(timeZone);
+      if (!canCollectFor(visit.status, isTelehealth, isToday)) {
         throw new ClinicalInputError(
           isTelehealth ? "Telehealth visits are paid by payment link." : "This visit is closed, so no payment can be added.",
         );
@@ -161,69 +152,26 @@ export async function collectPayment(session: Session, appointmentId: string, in
 
 // ─── Financial clearance ────────────────────────────────────
 
-const activePolicies = (organizationId: string, patientId: string) =>
-  ({
-    organizationId,
-    patientId,
-    isActive: true,
-    deletedAt: null,
-    priority: { in: ["PRIMARY", "SECONDARY"] },
-  }) satisfies Prisma.PatientInsuranceWhereInput;
-
-/** Records who checked coverage and when. "Verified" needs a policy to verify. */
-async function clearance(tx: Tx, session: Session, patientId: string, eligibilityStatus: EligibilityStatus) {
-  const { organizationId, userId } = session;
-  if (eligibilityStatus === "VERIFIED") {
-    const insured = await tx.patientInsurance.count({
-      where: { ...activePolicies(organizationId, patientId), coverageType: { not: "SELF_PAY" } },
-    });
-    if (insured === 0) {
-      throw new ClinicalInputError(
-        "No active insurance is on file. Choose Self-Pay, or add the policy to the patient's chart first.",
-        "eligibility",
-      );
-    }
-  }
-  return { eligibilityStatus, eligibilityCheckedAt: new Date(), eligibilityCheckedByUserId: userId };
-}
-
 /** The patient's active insurance and unpaid balances for the check-in form. Both are recorded as a VIEW. */
 export async function getCheckInInfo(session: Session, id: string): Promise<CheckInInfo> {
-  const { organizationId } = session;
-  const today = todayIn(await getOrganizationTimezone(organizationId));
+  const today = todayIn(await getOrganizationTimezone(session.organizationId));
   return changeVisit(
     session,
     id,
     (access) => access.canCheckIn,
-    async (tx, { patientId }) => {
-      await recordAuditLog({ action: "VIEW", resourceType: "PatientInsurance", resourceId: patientId }, { db: tx, session });
-      const policies = await tx.patientInsurance.findMany({
-        where: activePolicies(organizationId, patientId),
-        orderBy: { priority: "asc" },
-        select: {
-          id: true,
-          priority: true,
-          coverageType: true,
-          payerName: true,
-          planName: true,
-          memberId: true,
-          terminationDate: true,
-        },
-      });
-      return {
-        policies: policies.map(({ terminationDate, ...policy }) => {
-          const end = terminationDate?.toISOString().slice(0, 10) ?? null;
-          return { ...policy, endedOn: end && end < today ? end : null };
-        }),
-        balances: await loadBalances(tx, session, patientId),
-      };
-    },
+    async (tx, { patientId }) => ({
+      policies: await viewPolicies(tx, session, patientId, today),
+      balances: await loadBalances(tx, session, patientId),
+    }),
   );
 }
 
-/** The only way into Checked In for an in-clinic visit: coverage, any payments and the status are saved together. */
+/**
+ * The only way into Checked In for an in-clinic visit. Eligibility must be
+ * checked first. Any payments and the status are saved together.
+ */
 export async function checkInVisit(session: Session, id: string, expectedUpdatedAt: string, input: CheckInInput) {
-  const { eligibility, copayCents, balance, paymentMethod, externalReference } = input;
+  const { copayCents, balance, paymentMethod, externalReference } = input;
   await changeVisit(
     session,
     id,
@@ -233,51 +181,25 @@ export async function checkInVisit(session: Session, id: string, expectedUpdated
       if (!canCheckIn(visit.status, isTelehealth)) {
         throw new ClinicalInputError("Only an in-clinic visit on standby can be checked in.");
       }
-      const cleared = await clearance(tx, session, visit.patientId, eligibility);
+      if (!visit.eligibilityStatus) {
+        throw new ClinicalInputError("Verify the patient's eligibility, or choose Self-Pay, before checking in.");
+      }
+      // The policy may have been removed since it was verified.
+      await requireCoverage(tx, session.organizationId, visit.patientId, visit.eligibilityStatus);
       if (paymentMethod) {
         const shared = { paymentMethod, externalReference };
         if (balance) await recordPayment(tx, session, visit, { ...shared, ...balance, paymentType: "PREVIOUS_BALANCE" });
         if (copayCents > 0) {
-          const paymentType = eligibility === "SELF_PAY" ? "SELF_PAY_DEPOSIT" : "COPAY";
+          const paymentType = visit.eligibilityStatus === "SELF_PAY" ? "SELF_PAY_DEPOSIT" : "COPAY";
           await recordPayment(tx, session, visit, { ...shared, claimId: null, amountCents: copayCents, paymentType });
         }
       }
-      await applyChange(tx, session, visit, { ...cleared, status: "CHECKED_IN", checkedInAt: new Date() });
+      await applyChange(tx, session, visit, { status: "CHECKED_IN", checkedInAt: new Date() });
     },
   );
 }
 
 // ─── Telehealth pre-visit ───────────────────────────────────
-
-/** Nothing due confirms the visit. Otherwise a payment link is made and the visit waits for it. */
-export async function verifyEligibility(
-  session: Session,
-  id: string,
-  expectedUpdatedAt: string,
-  { eligibility, amountCents }: { eligibility: EligibilityStatus; amountCents: number },
-) {
-  await changeVisit(
-    session,
-    id,
-    ({ canRoom }) => canRoom,
-    async (tx, visit, isTelehealth) => {
-      checkCurrent(visit, expectedUpdatedAt);
-      if (!canVerifyEligibility(visit.status, isTelehealth)) {
-        throw new ClinicalInputError("Only a telehealth visit waiting for eligibility can be verified.");
-      }
-      const cleared = await clearance(tx, session, visit.patientId, eligibility);
-      if (amountCents === 0) {
-        await applyChange(tx, session, visit, { ...cleared, status: "CONFIRMED" });
-        return;
-      }
-      if (visit.startTime <= new Date()) {
-        throw new ClinicalInputError("This visit's start time has passed, so a payment link would already be expired. Reschedule it first.");
-      }
-      await createPaymentLink(tx, session, visit, amountCents);
-      await applyChange(tx, session, visit, { ...cleared, status: "AWAITING_PAYMENT" });
-    },
-  );
-}
 
 /** The visit goes back to Pending Eligibility, so a new amount can be set. */
 export async function withdrawLink(session: Session, id: string, expectedUpdatedAt: string) {

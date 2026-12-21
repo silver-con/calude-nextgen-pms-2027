@@ -43,7 +43,8 @@ async function Schedule({ searchParams }: Pick<PageProps<"/schedule">, "searchPa
   const { session, permissions } = allowed;
   const { organizationId } = session;
   const access = getScheduleAccess(permissions);
-  const today = todayIn(await getOrganizationTimezone(organizationId));
+  const timeZone = await getOrganizationTimezone(organizationId);
+  const today = todayIn(timeZone);
   const locationAccess = await getLocationAccess(session.userId, organizationId);
   if (!locationAccess.all && locationAccess.ids.length === 0) {
     return (
@@ -69,6 +70,7 @@ async function Schedule({ searchParams }: Pick<PageProps<"/schedule">, "searchPa
       initial={day}
       query={query}
       today={today}
+      timeZone={timeZone}
       access={access}
       currentUserId={session.userId}
       providers={providers}

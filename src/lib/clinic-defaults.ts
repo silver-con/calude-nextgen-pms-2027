@@ -29,6 +29,11 @@ export const PERMISSIONS = [
   { key: "clinical.record", category: "Clinical", description: "Record vitals, allergies and medications" },
   { key: "tasks.complete", category: "Clinical", description: "Start and complete clinical tasks" },
   { key: "soap.view", category: "Clinical", description: "View SOAP notes" },
+  {
+    key: "summary.print",
+    category: "Clinical",
+    description: "Print the After-Visit Summary at checkout, without opening SOAP notes",
+  },
   { key: "soap.edit", category: "Clinical", description: "Create and edit SOAP notes" },
   { key: "rx.prescribe", category: "Clinical", description: "Prescribe medications" },
   { key: "billing.view", category: "Billing", description: "View claims, charges and payments" },
@@ -73,7 +78,7 @@ export const ROLES: { name: RoleName; description: string; permissions: readonly
   {
     name: "Receptionist",
     description: "Front desk: patient check-in and scheduling",
-    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage", "rooming.manage", "payments.collect"],
+    permissions: ["patient.view", "patient.edit", "schedule.view", "schedule.manage", "rooming.manage", "payments.collect", "summary.print"],
   },
   {
     name: "Biller",

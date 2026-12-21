@@ -23,21 +23,61 @@ export type DeskType = (typeof DESK_TYPES)[number];
 export type DeskMethod = (typeof DESK_METHODS)[number];
 
 /** An earlier claim the patient owes money on. */
-export type OpenBalance = { claimId: string; claimNumber: string; visitDate: string; balanceDueCents: number };
-
-/** What the front desk needs to clear a patient. Dates are YYYY-MM-DD. */
-export type CheckInInfo = {
-  policies: {
-    id: string;
-    priority: InsurancePriority;
-    coverageType: CoverageType;
-    payerName: string;
-    planName: string | null;
-    memberId: string | null;
-    /** Set when the policy is no longer in effect today. */
-    endedOn: string | null;
-  }[];
-  balances: OpenBalance[];
+export type OpenBalance = {
+  claimId: string;
+  claimNumber: string;
+  visitDate: string;
+  balanceDueCents: number;
+  /** False while another payer may still pay part of it. The desk can't take money for it yet. */
+  isCollectable: boolean;
 };
+
+export type PolicyInfo = {
+  id: string;
+  priority: InsurancePriority;
+  coverageType: CoverageType;
+  payerName: string;
+  planName: string | null;
+  memberId: string | null;
+  /** YYYY-MM-DD, set when the policy ends before the visit. */
+  endedOn: string | null;
+};
+
+/** What the front desk needs to clear a patient. */
+export type CheckInInfo = { policies: PolicyInfo[]; balances: OpenBalance[] };
+
+// ─── Eligibility ────────────────────────────────────────────
+
+export type CopayKind = "PCP" | "SPECIALIST" | "PREVENTIVE";
+export const COPAY_LABELS: Record<CopayKind, string> = {
+  PCP: "Primary care",
+  SPECIALIST: "Specialist",
+  PREVENTIVE: "Preventive visit",
+};
+
+/** An EDI 271 benefit answer, saved as Appointment.eligibilityPayload. Dates are YYYY-MM-DD. */
+export type EligibilityResponse = {
+  /** Always true today: no clearinghouse is connected. */
+  simulated: true;
+  transaction: "EDI 270/271";
+  traceNumber: string;
+  checkedOn: string;
+  serviceDate: string;
+  policyId: string;
+  coverageStatus: "ACTIVE" | "INACTIVE";
+  payerName: string;
+  planName: string | null;
+  memberIdLast4: string | null;
+  effectiveDate: string | null;
+  terminationDate: string | null;
+  networkStatus: "IN_NETWORK";
+  copays: { kind: CopayKind; amountCents: number }[];
+  suggestedCopay: CopayKind;
+  deductibleCents: number;
+  deductibleMetCents: number;
+  coinsurancePercent: number;
+};
+
+export type EligibilityInfo = { policies: PolicyInfo[]; canUseSandbox: boolean; notes: string | null };
 
 export const paymentPath = (token: string) => `/pay/${token}`;

@@ -2,21 +2,21 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useLayoutEffect, useState, useTransition } from "react";
+import { useLayoutEffect, useRef, useState, useTransition } from "react";
 import {
   changeRoomAction,
   changeStatusAction,
   openOrStartNoteAction,
+  refreshScheduleAction,
   simulatePaymentAction,
-  verifyEligibilityAction,
   withdrawLinkAction,
 } from "@/app/(app)/schedule/actions";
 import {
   type AppointmentItem,
   canCheckIn,
-  CLOSED_STATUSES,
   formatLocalTime,
   formatLongDate,
+  formatTime,
   type LocationOption,
   type SavedDay,
   type ScheduleAccess,
@@ -27,23 +27,30 @@ import {
 } from "@/src/lib/appointment-format";
 import { type ActionResult, formatIsoDate } from "@/src/lib/clinical-format";
 import type { Option } from "@/src/lib/encounter-format";
+import { useAutoRefresh } from "../use-auto-refresh";
 import { AppointmentCard } from "./appointment-card";
 import { AppointmentDrawer, type DrawerValues } from "./appointment-drawer";
 import { CancelDialog } from "./cancel-dialog";
 import { CheckInDialog } from "./check-in-dialog";
+import { EligibilityDrawer } from "./eligibility-drawer";
 import { PaymentDrawer } from "./payment-drawer";
+import { RoomBoard } from "./room-board";
 import { ScheduleControls } from "./schedule-controls";
 
-type Open = { kind: "book" } | { kind: "edit" | "cancel" | "collect" | "check-in"; appointment: AppointmentItem } | null;
+type Open =
+  | { kind: "book" }
+  | { kind: "edit" | "cancel" | "collect" | "check-in" | "eligibility" | "follow-up"; appointment: AppointmentItem }
+  | null;
 
 /** Today's list by what happens next. Empty groups are left out. */
 function groupToday(appointments: AppointmentItem[]) {
   const group = ({ status, isTelehealth }: AppointmentItem) => {
-    if (CLOSED_STATUSES.includes(status)) return "Finished";
+    if (status === "COMPLETED") return "Ready for Checkout";
+    if (status === "CANCELLED" || status === "NO_SHOW") return "Cancelled & No Show";
     if (isTelehealth) return "Telehealth";
     return canCheckIn(status, isTelehealth) ? "Standby" : "In Clinic";
   };
-  return ["Standby", "Telehealth", "In Clinic", "Finished"]
+  return ["Standby", "Telehealth", "In Clinic", "Ready for Checkout", "Cancelled & No Show"]
     .map((title) => ({ title, items: appointments.filter((item) => group(item) === title) }))
     .filter(({ items }) => items.length > 0);
 }
@@ -53,6 +60,7 @@ export function ScheduleWorkspace({
   initial,
   query,
   today,
+  timeZone,
   access,
   currentUserId,
   providers,
@@ -62,6 +70,8 @@ export function ScheduleWorkspace({
   initial: ScheduleDay;
   query: ScheduleQuery;
   today: string;
+  /** The clinic's, for the time of the last update. */
+  timeZone: string;
   access: ScheduleAccess;
   currentUserId: string;
   providers: Option[];
@@ -75,11 +85,31 @@ export function ScheduleWorkspace({
   const [notice, setNotice] = useState<{ text: string; otherDay: string | null } | null>(null);
   const [error, setError] = useState<{ id: string; text: string } | null>(null);
   const [pending, startTransition] = useTransition();
+  const [refreshing, startRefreshing] = useTransition();
+  const [offline, setOffline] = useState(false);
+  // Counts saves, so an update that was asked for before a save can't undo it on screen.
+  const saves = useRef(0);
+  // Today only, and never under an open form.
+  useAutoRefresh(() => {
+    if (open || pending || refreshing) return;
+    const asked = saves.current;
+    startRefreshing(async () => {
+      const result = await refreshScheduleAction(query).catch(() => null);
+      setOffline(!result?.ok);
+      if (result?.ok && saves.current === asked) setDay(result.data);
+    });
+  }, day.date === today);
   // Next.js keeps hidden pages alive; close the drawer so it doesn't reappear.
   useLayoutEffect(() => () => setOpen(null), []);
 
-  function saved({ day: fresh, savedDate }: SavedDay, text?: string) {
+  function show(fresh: ScheduleDay) {
+    saves.current += 1;
     setDay(fresh);
+    setOffline(false);
+  }
+
+  function saved({ day: fresh, savedDate }: SavedDay, text?: string) {
+    show(fresh);
     setOpen(null);
     setError(null);
     setNotice(text ? { text, otherDay: savedDate === fresh.date ? null : savedDate } : null);
@@ -116,6 +146,16 @@ export function ScheduleWorkspace({
     });
   }
 
+  /** Saved inside the check-in popup: it carries on with the fresh visit. */
+  function verified({ day: fresh }: SavedDay) {
+    show(fresh);
+    setOpen((current) => {
+      if (current?.kind !== "check-in") return current;
+      const appointment = fresh.appointments.find(({ id }) => id === current.appointment.id);
+      return appointment ? { kind: "check-in", appointment } : null;
+    });
+  }
+
   const count = day.appointments.length;
   const openLocations = locations.map(({ id, name, isTelehealth }) => ({ id, name, isTelehealth }));
   const pick = (options: Option[], ids: string[]) =>
@@ -137,7 +177,15 @@ export function ScheduleWorkspace({
   return (
     <>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold">Schedule</h1>
+        <div>
+          <h1 className="text-xl font-semibold">Schedule</h1>
+          {day.date === today && (
+            <p className={`text-xs ${offline ? "font-semibold text-red-700" : "text-slate-600"}`}>
+              {offline ? "Not updating. Last update " : "Updated "}
+              {formatTime(day.loadedAt, timeZone)}
+            </p>
+          )}
+        </div>
         {access.canManage && (
           <button
             type="button"
@@ -189,6 +237,7 @@ export function ScheduleWorkspace({
         )}
       </div>
 
+      {day.board && <RoomBoard rooms={day.board} loadedAt={day.loadedAt} />}
       <section aria-label="Appointments">
         <h2 className="font-semibold text-slate-900">
           {formatLongDate(day.date)}{" "}
@@ -227,6 +276,7 @@ export function ScheduleWorkspace({
                       key={appointment.id}
                       appointment={appointment}
                       access={access}
+                      loadedAt={day.loadedAt}
                       busy={pending}
                       error={error?.id === appointment.id ? error.text : null}
                       onChange={(change, roomId) => changeStatus(appointment, change, undefined, roomId)}
@@ -234,10 +284,8 @@ export function ScheduleWorkspace({
                         save(appointment.id, () => changeRoomAction(query, appointment.id, appointment.updatedAt, roomId))
                       }
                       onCheckIn={() => setOpen({ kind: "check-in", appointment })}
-                      onVerify={(formData) =>
-                        verifyEligibilityAction(query, appointment.id, appointment.updatedAt, formData)
-                      }
-                      onVerified={saved}
+                      onVerify={() => setOpen({ kind: "eligibility", appointment })}
+                      onFollowUp={() => setOpen({ kind: "follow-up", appointment })}
                       onCollect={() => setOpen({ kind: "collect", appointment })}
                       onWithdraw={() =>
                         save(appointment.id, () => withdrawLinkAction(query, appointment.id, appointment.updatedAt))
@@ -267,6 +315,15 @@ export function ScheduleWorkspace({
           appointment={open.appointment}
           query={query}
           onSaved={saved}
+          onVerified={verified}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open?.kind === "eligibility" && (
+        <EligibilityDrawer
+          appointment={open.appointment}
+          query={query}
+          onSaved={saved}
           onClose={() => setOpen(null)}
         />
       )}
@@ -278,10 +335,17 @@ export function ScheduleWorkspace({
           onClose={() => setOpen(null)}
         />
       )}
-      {(open?.kind === "book" || open?.kind === "edit") && (
+      {(open?.kind === "book" || open?.kind === "edit" || open?.kind === "follow-up") && (
         <AppointmentDrawer
           appointment={open.kind === "edit" ? open.appointment : null}
-          defaults={open.kind === "edit" ? editValues(open.appointment) : newValues}
+          followUpFor={open.kind === "follow-up" ? open.appointment.patient : null}
+          defaults={
+            open.kind === "edit"
+              ? editValues(open.appointment)
+              : open.kind === "follow-up"
+                ? followUpValues(open.appointment)
+                : newValues
+          }
           query={query}
           providers={providers}
           locations={openLocations}
@@ -294,6 +358,17 @@ export function ScheduleWorkspace({
     </>
   );
 }
+
+/** The same provider and place. Staff choose the day and time. */
+const followUpValues = (appointment: AppointmentItem): DrawerValues => ({
+  ...editValues(appointment),
+  date: "",
+  time: "",
+  durationMinutes: "20",
+  visitType: "FOLLOW_UP",
+  roomId: "",
+  reasonForVisit: "",
+});
 
 const editValues = (appointment: AppointmentItem): DrawerValues => ({
   providerId: appointment.provider.id,

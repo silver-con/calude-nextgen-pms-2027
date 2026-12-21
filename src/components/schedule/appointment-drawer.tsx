@@ -48,6 +48,7 @@ const withCurrent = <T extends Option>(options: T[], current?: T) =>
 /** Books an appointment, or edits `appointment` when given. */
 export function AppointmentDrawer({
   appointment,
+  followUpFor = null,
   defaults,
   query,
   providers,
@@ -58,6 +59,8 @@ export function AppointmentDrawer({
   onClose,
 }: {
   appointment: AppointmentItem | null;
+  /** The patient of a finished visit, chosen in advance for a follow-up. */
+  followUpFor?: PatientChoice | null;
   defaults: DrawerValues;
   query: ScheduleQuery;
   providers: Option[];
@@ -70,7 +73,7 @@ export function AppointmentDrawer({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [values, setValues] = useState(defaults);
-  const [patient, setPatient] = useState<PatientChoice | null>(null);
+  const [patient, setPatient] = useState(followUpFor);
   const [errors, setErrors] = useState<ClinicalErrors>({});
   const [warnings, setWarnings] = useState<string[]>([]);
   const [pending, startTransition] = useTransition();
@@ -140,7 +143,7 @@ export function AppointmentDrawer({
   if (roomId && values.locationId === appointment?.location.id && !roomOptions.some(([id]) => id === roomId)) {
     roomOptions.push([roomId, `${roomNumber} (inactive)`]);
   }
-  const title = !appointment ? "Book appointment" : mode === "reschedule" ? "Reschedule appointment" : "Edit visit";
+  const title = !appointment ? (followUpFor ? "Book follow-up" : "Book appointment") : mode === "reschedule" ? "Reschedule appointment" : "Edit visit";
 
   return (
     <dialog

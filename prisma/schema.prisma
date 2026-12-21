@@ -1009,6 +1009,18 @@ model Appointment {
   eligibilityStatus          EligibilityStatus?
   eligibilityCheckedAt       DateTime?          @db.Timestamptz(6)
   eligibilityCheckedByUserId String?            @db.Uuid
+  /// What the patient is expected to pay for this visit. 0 = nothing due. This
+  /// and the next two fields are set only with an eligibilityStatus (CHECK).
+  expectedCopayCents         Int?
+  /// Portal or phone reference notes from the eligibility check.
+  eligibilityNotes           String?            @db.VarChar(500)
+  /// The EDI 271 answer as shown to staff (EligibilityResponse in
+  /// src/lib/payment-format.ts). VERIFIED only. Null for a manual check.
+  eligibilityPayload         Json?
+  /// When the patient entered the current room. Set only by a trigger.
+  roomedAt                   DateTime?          @db.Timestamptz(6)
+  /// When the visit reached its current status. Set only by a trigger.
+  statusChangedAt            DateTime?          @db.Timestamptz(6)
   /// The visit's SOAP note. Only after check-in, one appointment per note.
   encounterId                String?            @unique @db.Uuid
 

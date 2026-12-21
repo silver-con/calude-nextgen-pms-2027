@@ -4,6 +4,7 @@ import { NoAccess } from "@/src/components/no-access";
 import { PrintFacts, PrintNotFound, PrintSection, PrintSheet, PrintTable } from "@/src/components/print/print-sheet";
 import { PrintToolbar } from "@/src/components/print/print-toolbar";
 import { formatDateTime, formatIsoDate, SEVERITY_LABELS } from "@/src/lib/clinical-format";
+import { canPrintSummary, PRINT_SUMMARY } from "@/src/lib/appointments";
 import { getNoteAccess, VIEW_NOTES } from "@/src/lib/encounters";
 import { formatPhone, todayIn } from "@/src/lib/patient-format";
 import { getPatientAccess, VIEW_PATIENTS } from "@/src/lib/patients";
@@ -25,8 +26,8 @@ export default function VisitSummaryPage({ params }: Props) {
 async function VisitSummary({ params }: Pick<Props, "params">) {
   const { patientId, encounterId } = await params;
   const access = await getPatientAccess(VIEW_PATIENTS);
-  if (!access || !getNoteAccess(access.permissions).canView) {
-    return <NoAccess permission={access ? VIEW_NOTES : VIEW_PATIENTS} />;
+  if (!access || !canPrintSummary(access.permissions)) {
+    return <NoAccess permission={access ? `${VIEW_NOTES} or ${PRINT_SUMMARY}` : VIEW_PATIENTS} />;
   }
   // Records the HIPAA EXPORT entry for this visit.
   const summary = await openVisitSummary(access.session, patientId, encounterId);
@@ -45,7 +46,12 @@ async function VisitSummary({ params }: Pick<Props, "params">) {
   const today = formatIsoDate(todayIn(timeZone));
   return (
     <>
-      <PrintToolbar backHref={`/patients/${patientId}/encounters/${encounter.id}`} backLabel="Back to Note" />
+      {/* summary.print opens only the handout, never the note. */}
+      {getNoteAccess(access.permissions).canView ? (
+        <PrintToolbar backHref={`/patients/${patientId}/encounters/${encounter.id}`} backLabel="Back to Note" />
+      ) : (
+        <PrintToolbar backHref="/schedule" backLabel="Back to Schedule" />
+      )}
       <PrintSheet
         letterhead={letterhead}
         title="After-Visit Summary"

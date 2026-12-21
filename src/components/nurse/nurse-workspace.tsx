@@ -13,6 +13,7 @@ import type { NurseAccess, NurseStation, NurseVisit } from "@/src/lib/task-forma
 import { Notice } from "../clinical/ui";
 import { INPUT_CLASS } from "../form-fields";
 import { useAutoRefresh } from "../use-auto-refresh";
+import { RoomBoard } from "../schedule/room-board";
 import { ProcedureQueue } from "./procedure-queue";
 import { StandbyStrip } from "./standby-strip";
 import { VisitQueue } from "./visit-queue";
@@ -64,7 +65,9 @@ export function NurseWorkspace({ initial, access }: { initial: NurseStation; acc
 
   const here = (id: string) => !locationId || id === locationId;
   const visits = station.visits?.filter(({ location }) => here(location.id)) ?? null;
+  const board = station.board?.filter(({ location }) => here(location.id)) ?? null;
   const queue = {
+    loadedAt: station.loadedAt,
     access,
     busy: saving,
     error,
@@ -118,7 +121,8 @@ export function NurseWorkspace({ initial, access }: { initial: NurseStation; acc
       </header>
 
       {notice && <Notice tone="info">{notice}</Notice>}
-      {visits && <StandbyStrip visits={visits} rooms={station.rooms.filter((room) => here(room.locationId))} />}
+      {board && <RoomBoard rooms={board} loadedAt={station.loadedAt} />}
+      {visits && <StandbyStrip visits={visits} />}
       <ProcedureQueue
         tasks={station.tasks.filter((task) => here(task.locationId))}
         now={station.loadedAt}

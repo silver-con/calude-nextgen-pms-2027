@@ -5,7 +5,6 @@ import { isIP } from "node:net";
 import { headers } from "next/headers";
 import type { AuditAction, Prisma } from "@/app/generated/prisma/client";
 import { getCurrentSession, type Session, UnauthorizedError } from "./auth";
-import { PLATFORM_ROLE } from "./clinic-defaults";
 import { type DbClient, prisma } from "./prisma";
 
 const USER_AGENT_MAX_LENGTH = 512;
@@ -92,6 +91,6 @@ export async function recordPlatformAuditLog(
 ) {
   const { ipAddress, userAgent } = await recordAuditLog(event, { db, session });
   await db.auditLog.create({
-    data: { ...event, organizationId: clinicId, actorUserId: null, actorRole: PLATFORM_ROLE, ipAddress, userAgent },
+    data: { ...event, organizationId: clinicId, actorUserId: null, actorRole: session.roleName, ipAddress, userAgent },
   });
 }

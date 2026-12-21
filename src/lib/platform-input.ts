@@ -1,5 +1,5 @@
-// Checks the clinic onboarding form before it reaches the database.
-import { line } from "./appointment-input";
+// Checks the platform admin forms before they reach the database.
+import { asUuid, line } from "./appointment-input";
 import type { ClinicalErrors } from "./clinical-format";
 import type { Parsed } from "./clinical-input";
 import { TIME_ZONES } from "./location-format";
@@ -19,14 +19,61 @@ export type NewClinicInput = {
   admin: { firstName: string; lastName: string; email: string };
 };
 
-export function parseNewClinic(formData: FormData): Parsed<NewClinicInput> {
-  const errors: ClinicalErrors = {};
-  const text = (name: string, label: string, max: number) => {
+export type OperatorDetailsInput = { firstName: string; lastName: string; roleId: string; isActive: boolean };
+export type NewOperatorInput = {
+  firstName: string;
+  lastName: string;
+  /** Always lowercase. */
+  email: string;
+  roleId: string;
+};
+
+/** Reads required text fields, adding a message to `errors` for each bad one. */
+function textReader(formData: FormData, errors: ClinicalErrors) {
+  return (name: string, label: string, max: number) => {
     const value = line(formData.get(name)) ?? "";
     if (!value) errors[name] = `${label} is required.`;
     else if (value.length > max) errors[name] = `${label} must be ${max} characters or fewer.`;
     return value;
   };
+}
+
+function parseEmail(text: ReturnType<typeof textReader>, label: string, errors: ClinicalErrors) {
+  // Emails are stored in lowercase.
+  const email = text("email", label, 254).toLowerCase();
+  if (email && !errors.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.email = "Enter a valid email address.";
+  return email;
+}
+
+function parseOperatorBasics(formData: FormData, errors: ClinicalErrors) {
+  const text = textReader(formData, errors);
+  const firstName = text("firstName", "First name", 100);
+  const lastName = text("lastName", "Last name", 100);
+  const roleId = asUuid(formData.get("roleId")) ?? "";
+  if (!roleId) errors.roleId = "Choose a role.";
+  return { firstName, lastName, roleId };
+}
+
+export function parseNewOperator(formData: FormData): Parsed<NewOperatorInput> {
+  const errors: ClinicalErrors = {};
+  const basics = parseOperatorBasics(formData, errors);
+  const email = parseEmail(textReader(formData, errors), "Work email", errors);
+  if (Object.keys(errors).length > 0) return { ok: false, errors };
+  return { ok: true, input: { ...basics, email } };
+}
+
+export function parseOperatorDetails(formData: FormData): Parsed<OperatorDetailsInput> {
+  const errors: ClinicalErrors = {};
+  const basics = parseOperatorBasics(formData, errors);
+  const status = formData.get("status");
+  if (status !== "active" && status !== "deactivated") errors.status = "Choose a status.";
+  if (Object.keys(errors).length > 0) return { ok: false, errors };
+  return { ok: true, input: { ...basics, isActive: status === "active" } };
+}
+
+export function parseNewClinic(formData: FormData): Parsed<NewClinicInput> {
+  const errors: ClinicalErrors = {};
+  const text = textReader(formData, errors);
 
   const name = text("name", "Organization name", 200);
   const npi = text("npi", "NPI", 200);
@@ -51,9 +98,7 @@ export function parseNewClinic(formData: FormData): Parsed<NewClinicInput> {
 
   const firstName = text("firstName", "First name", 100);
   const lastName = text("lastName", "Last name", 100);
-  // Emails are stored in lowercase.
-  const email = text("email", "Email", 254).toLowerCase();
-  if (email && !errors.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.email = "Enter a valid email address.";
+  const email = parseEmail(text, "Email", errors);
 
   if (Object.keys(errors).length > 0) return { ok: false, errors };
   return {

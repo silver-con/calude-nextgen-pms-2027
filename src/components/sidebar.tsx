@@ -39,6 +39,7 @@ const PLATFORM_SECTIONS: typeof SECTIONS = [
     title: "Platform",
     items: [
       { label: "Platform Admin", href: "/platform-admin" },
+      { label: "Platform Team", href: "/platform-admin/team" },
       { label: "Audit Logs", href: "/admin/audit-logs", permission: "audit.view" },
     ],
   },
@@ -59,6 +60,12 @@ export function Sidebar({
     items: items.filter(({ permission }) => !permission || permissions.includes(permission)),
   })).filter(({ items }) => items.length > 0);
 
+  // Only the closest match, because one item's address can start with another's.
+  const activeHref = sections
+    .flatMap(({ items }) => items.flatMap(({ href }) => href ?? []))
+    .filter((href) => pathname === href || pathname.startsWith(`${href}/`))
+    .sort((a, b) => b.length - a.length)[0];
+
   return (
     <>
       <div className="px-5 py-5">
@@ -71,7 +78,7 @@ export function Sidebar({
             <p className="px-2 pb-1 text-xs font-medium text-slate-500">{title}</p>
             <ul className="space-y-0.5">
               {items.map(({ label, href, noPrefetch }) => {
-                const isActive = href !== undefined && (pathname === href || pathname.startsWith(`${href}/`));
+                const isActive = href !== undefined && href === activeHref;
                 return (
                   <li key={label}>
                     {href ? (

@@ -1,9 +1,18 @@
 // What every clinic starts with. Used by the seed for the demo clinic and by
 // clinic onboarding, so both get the same permissions, roles and sample fees.
 
-/** The software owner's organization, and the role of its users. */
+/** The software owner's organization, and the role that manages its team. */
 export const PLATFORM_NAME = "NextGen Platform";
 export const PLATFORM_ROLE = "Platform Super-Admin";
+
+/** The roles of platform operators. Each one's only permission is audit.view. */
+export const PLATFORM_ROLES = [
+  { name: PLATFORM_ROLE, description: "Manages clinic organizations and the platform team" },
+  { name: "Onboarding Specialist", description: "Sets up new clinic organizations" },
+  { name: "Platform Support", description: "Helps clinic organizations" },
+];
+
+export const isPlatformRole = (name: string | null) => PLATFORM_ROLES.some((role) => role.name === name);
 
 export const CLINIC_ADMIN_ROLE = "Clinic Admin";
 

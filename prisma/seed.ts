@@ -13,7 +13,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import type { Prisma } from "../app/generated/prisma/client";
 import { localDateTimeIn, zonedTimeToUtc } from "../src/lib/clinical-input";
-import { FEE_SCHEDULE, PERMISSIONS, PLATFORM_NAME, PLATFORM_ROLE, ROLES } from "../src/lib/clinic-defaults";
+import { FEE_SCHEDULE, PERMISSIONS, PLATFORM_NAME, PLATFORM_ROLE, PLATFORM_ROLES, ROLES } from "../src/lib/clinic-defaults";
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -1079,19 +1079,27 @@ async function seedPlatform(tx: Prisma.TransactionClient) {
       select: { id: true },
     }));
 
-  // Its only permission: reading its own audit log.
+  // Every platform role's only permission: reading the platform's own audit log.
   const permission = PERMISSIONS.find(({ key }) => key === "audit.view")!;
   const { id: permissionId } = await tx.permission.upsert({
     where: { organizationId_key: { organizationId, key: permission.key } },
     create: { ...permission, organizationId },
     update: { category: permission.category, description: permission.description },
   });
-  const { id: roleId } = await tx.role.upsert({
-    where: { organizationId_name: { organizationId, name: PLATFORM_ROLE } },
-    create: { organizationId, name: PLATFORM_ROLE, description: "Manages clinic organizations", isSystem: true },
-    update: {},
-  });
-  await tx.rolePermission.createMany({ data: [{ organizationId, roleId, permissionId }], skipDuplicates: true });
+  const known = new Map(
+    (await tx.role.findMany({ where: { organizationId }, select: { id: true, name: true } })).map(({ id, name }) => [name, id]),
+  );
+  const added: { id: string; name: string }[] = [];
+  for (const { name, description } of PLATFORM_ROLES) {
+    if (known.has(name)) continue;
+    const { id } = await tx.role.create({
+      data: { organizationId, name, description, isSystem: true, permissions: { create: { permissionId } } },
+      select: { id: true },
+    });
+    known.set(name, id);
+    added.push({ id, name });
+  }
+  const roleId = known.get(PLATFORM_ROLE)!;
   const { id: userId } = await tx.user.upsert({
     where: { email: PLATFORM_ADMIN.email, organizationId },
     create: { ...PLATFORM_ADMIN, organizationId, roleId, isPlatformAdmin: true },
@@ -1112,6 +1120,18 @@ async function seedPlatform(tx: Prisma.TransactionClient) {
       },
     });
   }
+  await tx.auditLog.createMany({
+    data: added.map(({ id, name }) => ({
+      organizationId,
+      actorUserId: userId,
+      actorRole: PLATFORM_ROLE,
+      action: "CREATE" as const,
+      resourceType: "Role",
+      resourceId: id,
+      userAgent: "prisma-seed",
+      changes: { before: null, after: { name, permissions: [permission.key] } },
+    })),
+  });
 }
 
 async function seed(prisma: PrismaClient) {

@@ -15,10 +15,10 @@ import type { NewClinicInput } from "./platform-input";
 import { prisma } from "./prisma";
 
 const PLATFORM_ADMIN = "platform admin";
-const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+export const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const CLINIC_PAGE_SIZE = 25;
 
-type Tx = Prisma.TransactionClient;
+export type Tx = Prisma.TransactionClient;
 
 /** A rejected change. The messages are safe to show, keyed by form field. */
 export class PlatformInputError extends Error {

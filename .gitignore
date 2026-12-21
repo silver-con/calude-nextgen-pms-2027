@@ -44,3 +44,6 @@ next-env.d.ts
 
 # keep the env template committable
 !.env.example
+
+# uploaded patient files (PHI) - never commit
+/storage/

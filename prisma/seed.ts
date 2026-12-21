@@ -5,6 +5,9 @@
 // in sync with this file. Everything runs in one transaction, so a failed run
 // leaves nothing behind. All people and identifiers are fictional.
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import type { Prisma } from "../app/generated/prisma/client";
@@ -977,6 +980,101 @@ const PRESCRIPTIONS: Record<string, SeedPrescription> = {
   },
 };
 
+// Robert's knee MRI request is approved. Sofia's brain MRI request is still
+// waiting for the payer, to test recording a decision. Auth and case numbers
+// are made up.
+type SeedPriorAuth = {
+  request: Pick<Prisma.PriorAuthorizationUncheckedCreateInput, "serviceDescription" | "cptCodes" | "icd10Codes" | "notes">;
+  submitted: { submittedAt: Date; referenceNumber: string };
+  approved?: { authNumber: string; decisionDate: Date; effectiveDate: Date; expirationDate: Date; approvedUnits: number };
+};
+
+const PRIOR_AUTHORIZATIONS: Record<string, SeedPriorAuth> = {
+  "Robert Thompson": {
+    request: {
+      serviceDescription: "MRI Right Knee w/o Contrast",
+      cptCodes: "73721",
+      icd10Codes: "M17.11",
+      notes: "Knee pain persists despite acetaminophen, home exercises and a steroid injection on 12/01/2026.",
+    },
+    submitted: { submittedAt: at("2026-12-03T15:20:00Z"), referenceNumber: "REF-2026-558120" },
+    approved: {
+      authNumber: "PA-7734190",
+      decisionDate: date("2026-12-08"),
+      effectiveDate: date("2026-12-08"),
+      expirationDate: date("2027-03-08"),
+      approvedUnits: 1,
+    },
+  },
+  "Sofia Ramirez": {
+    request: {
+      serviceDescription: "MRI Brain w/ & w/o Contrast",
+      cptCodes: "70553",
+      icd10Codes: "G43.909",
+      notes: "Recurrent migraine, 5 headaches in 4 weeks. Neurologic exam normal.",
+    },
+    submitted: { submittedAt: at("2026-12-18T17:05:00Z"), referenceNumber: "REF-2026-561947" },
+  },
+};
+
+// The file is a one-page placeholder made by placeholderPdf(), written under
+// storage/uploads/ (ignored by Git).
+const SAMPLE_DOCUMENT = {
+  patient: { firstName: "Sofia", lastName: "Ramirez" },
+  data: {
+    title: "BCBS of Texas Insurance Card",
+    category: "INSURANCE_CARD",
+    documentDate: date("2026-12-18"),
+    notes: "Sample placeholder file, not a real card.",
+    fileName: "bcbs-insurance-card.pdf",
+    mimeType: "application/pdf",
+  },
+  lines: [
+    "SAMPLE DOCUMENT - NOT A REAL INSURANCE CARD",
+    "Fictional test data for local development",
+    "",
+    "Title: BCBS of Texas Insurance Card",
+    "Patient: Sofia Ramirez",
+    "Member ID: XOJ847215936",
+    "Group: TX0193847",
+  ],
+} as const;
+
+/** A minimal one-page PDF. Lines must be ASCII without parentheses or backslashes. */
+function placeholderPdf(lines: readonly string[]): Buffer {
+  const content = `BT /F1 14 Tf 72 720 Td 22 TL ${lines.map((line) => `(${line}) Tj T*`).join(" ")} ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  pdf += offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("");
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, "ascii");
+}
+
+/** Writes the sample document's file if it is missing. Never overwrites. */
+async function writeSampleFile(storageKey: string): Promise<void> {
+  const filePath = path.join(process.cwd(), "storage", "uploads", storageKey);
+  await mkdir(path.dirname(filePath), { recursive: true });
+  try {
+    await writeFile(filePath, placeholderPdf(SAMPLE_DOCUMENT.lines), { flag: "wx" });
+    console.log("Created the sample document's file under storage/uploads/.");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
+
 /** A wall-clock time at the clinic, `dayOffset` days from today, as UTC. */
 function clinicTime(dayOffset: number, time: string, timeZone: string): Date {
   const day = new Date(`${localDateTimeIn(timeZone).slice(0, 10)}T00:00:00Z`);
@@ -1742,8 +1840,146 @@ async function seed(prisma: PrismaClient) {
         );
       }
 
+      // Sample prior authorizations, added only while the patient has none.
+      const auditPriorAuth = (action: "CREATE" | "UPDATE", resourceId: string, changes: Prisma.InputJsonObject) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: providerId,
+            actorRole: "Provider",
+            action,
+            resourceType: "PriorAuthorization",
+            resourceId,
+            userAgent: "prisma-seed",
+            changes,
+          },
+        });
+
+      for (const [fullName, { request, submitted, approved }] of Object.entries(PRIOR_AUTHORIZATIONS)) {
+        const [firstName, lastName] = fullName.split(" ");
+        const patient = await tx.patient.findFirst({
+          where: { organizationId, firstName, lastName, deletedAt: null },
+          select: {
+            id: true,
+            insurances: {
+              where: { priority: "PRIMARY", isActive: true, deletedAt: null },
+              select: { id: true, payerName: true },
+            },
+          },
+        });
+        const policy = patient?.insurances[0];
+        if (!patient || !policy) {
+          console.log(`Skipped the sample prior authorization for ${fullName}: no patient with active primary insurance.`);
+          continue;
+        }
+        if ((await tx.priorAuthorization.count({ where: { organizationId, patientId: patient.id } })) > 0) continue;
+
+        const priorAuth = await tx.priorAuthorization.create({
+          data: {
+            ...request,
+            organizationId,
+            patientId: patient.id,
+            patientInsuranceId: policy.id,
+            payerNameSnapshot: policy.payerName,
+            orderingProviderId: providerId,
+            createdByUserId: providerId,
+          },
+        });
+        await auditPriorAuth("CREATE", priorAuth.id, {
+          before: null,
+          after: {
+            ...request,
+            patientId: patient.id,
+            patientInsuranceId: policy.id,
+            payerNameSnapshot: policy.payerName,
+            orderingProviderId: providerId,
+            status: "DRAFT",
+          },
+        });
+
+        const updatePriorAuth = async (
+          before: Prisma.InputJsonObject & { status: string },
+          data: Prisma.PriorAuthorizationUncheckedUpdateInput,
+        ) => {
+          await tx.priorAuthorization.update({ where: { organizationId_id: { organizationId, id: priorAuth.id } }, data });
+          // JSON round trip turns dates into ISO strings.
+          await auditPriorAuth("UPDATE", priorAuth.id, { before, after: JSON.parse(JSON.stringify(data)) });
+        };
+        await updatePriorAuth(
+          { status: "DRAFT", submittedAt: null, referenceNumber: null },
+          { status: "SUBMITTED", ...submitted },
+        );
+        if (approved) {
+          await updatePriorAuth(
+            {
+              status: "SUBMITTED",
+              authNumber: null,
+              decisionDate: null,
+              effectiveDate: null,
+              expirationDate: null,
+              approvedUnits: null,
+            },
+            { status: "APPROVED", ...approved },
+          );
+        }
+      }
+
+      // Sample document, added only while the patient has none.
+      const documentPatient = await tx.patient.findFirst({
+        where: { organizationId, ...SAMPLE_DOCUMENT.patient, deletedAt: null },
+        select: { id: true },
+      });
+      if (!documentPatient) {
+        console.log("Skipped the sample document: the patient was not found.");
+      } else if ((await tx.patientDocument.count({ where: { organizationId, patientId: documentPatient.id } })) === 0) {
+        const uploadedByUserId = getOrThrow(userIds, "Receptionist");
+        const document = await tx.patientDocument.create({
+          data: {
+            ...SAMPLE_DOCUMENT.data,
+            organizationId,
+            patientId: documentPatient.id,
+            fileSizeBytes: placeholderPdf(SAMPLE_DOCUMENT.lines).length,
+            storageKey: `${organizationId}/${documentPatient.id}/${randomUUID()}.pdf`,
+            uploadedByUserId,
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: uploadedByUserId,
+            actorRole: "Receptionist",
+            action: "CREATE",
+            resourceType: "PatientDocument",
+            resourceId: document.id,
+            userAgent: "prisma-seed",
+            changes: {
+              before: null,
+              after: {
+                patientId: document.patientId,
+                title: document.title,
+                category: document.category,
+                documentDate: document.documentDate.toISOString(),
+                fileName: document.fileName,
+                mimeType: document.mimeType,
+                fileSizeBytes: document.fileSizeBytes,
+              },
+            },
+          },
+        });
+      }
+      const sampleDocument = await tx.patientDocument.findFirst({
+        where: {
+          organizationId,
+          fileName: SAMPLE_DOCUMENT.data.fileName,
+          title: SAMPLE_DOCUMENT.data.title,
+          fileSizeBytes: placeholderPdf(SAMPLE_DOCUMENT.lines).length,
+        },
+        orderBy: { createdAt: "asc" },
+        select: { storageKey: true },
+      });
+
       const where = { organizationId };
-      return {
+      const counts = {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
         locations: await tx.clinicLocation.count({ where }),
         permissions: await tx.permission.count({ where }),
@@ -1772,8 +2008,11 @@ async function seed(prisma: PrismaClient) {
         labOrderTests: await tx.labOrderTest.count({ where }),
         labResultItems: await tx.labResultItem.count({ where }),
         prescriptions: await tx.prescription.count({ where }),
+        priorAuthorizations: await tx.priorAuthorization.count({ where }),
+        patientDocuments: await tx.patientDocument.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
+      return { counts, sampleStorageKey: sampleDocument?.storageKey };
     },
     { timeout: 30_000 },
   );
@@ -1784,8 +2023,11 @@ async function main() {
   const adapter = new PrismaPg({ connectionString: getLocalDatabaseUrl(), options: "-c timezone=UTC" });
   const prisma = new PrismaClient({ adapter });
   try {
+    const { counts, sampleStorageKey } = await seed(prisma);
+    // After the commit, so a failed seed leaves no stray file.
+    if (sampleStorageKey) await writeSampleFile(sampleStorageKey);
     console.log(`Seeded ${ORGANIZATION.name}. Row counts:`);
-    console.table(await seed(prisma));
+    console.table(counts);
   } finally {
     await prisma.$disconnect();
   }

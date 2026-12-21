@@ -253,6 +253,8 @@ model Organization {
   labOrderTests         LabOrderTest[]
   labResultItems        LabResultItem[]
   prescriptions         Prescription[]
+  patientDocuments      PatientDocument[]
+  priorAuthorizations   PriorAuthorization[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -340,6 +342,10 @@ model User {
   prescriptionsPrescribed Prescription[]           @relation("PrescriptionPrescriber")
   prescriptionsSigned     Prescription[]           @relation("PrescriptionSignedBy")
   prescriptionsCreated    Prescription[]           @relation("PrescriptionCreatedBy")
+  documentsUploaded       PatientDocument[]        @relation("DocumentUploadedBy")
+  documentsReviewed       PatientDocument[]        @relation("DocumentReviewedBy")
+  priorAuthsOrdered       PriorAuthorization[]     @relation("PriorAuthOrderingProvider")
+  priorAuthsCreated       PriorAuthorization[]     @relation("PriorAuthCreatedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -543,20 +549,22 @@ model Patient {
   updatedAt DateTime  @updatedAt @db.Timestamptz(6)
   deletedAt DateTime? @db.Timestamptz(6)
 
-  organization    Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization        Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   /// Composite FK: the provider must be a User in the same organization.
-  primaryProvider User?               @relation("PatientPrimaryProvider", fields: [organizationId, primaryProviderId], references: [organizationId, id], onDelete: Restrict)
-  nkdaRecordedBy  User?               @relation("PatientNkdaRecordedBy", fields: [organizationId, nkdaRecordedByUserId], references: [organizationId, id], onDelete: Restrict)
-  insurances      PatientInsurance[]
-  allergies       PatientAllergy[]
-  problems        PatientProblem[]
-  medications     PatientMedication[]
-  vitals          PatientVital[]
-  encounters      Encounter[]
-  appointments    Appointment[]
-  superbills      Superbill[]
-  labOrders       LabOrder[]
-  prescriptions   Prescription[]
+  primaryProvider     User?                @relation("PatientPrimaryProvider", fields: [organizationId, primaryProviderId], references: [organizationId, id], onDelete: Restrict)
+  nkdaRecordedBy      User?                @relation("PatientNkdaRecordedBy", fields: [organizationId, nkdaRecordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  insurances          PatientInsurance[]
+  allergies           PatientAllergy[]
+  problems            PatientProblem[]
+  medications         PatientMedication[]
+  vitals              PatientVital[]
+  encounters          Encounter[]
+  appointments        Appointment[]
+  superbills          Superbill[]
+  labOrders           LabOrder[]
+  prescriptions       Prescription[]
+  documents           PatientDocument[]
+  priorAuthorizations PriorAuthorization[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -594,11 +602,12 @@ model PatientInsurance {
   updatedAt             DateTime                 @updatedAt @db.Timestamptz(6)
   deletedAt             DateTime?                @db.Timestamptz(6)
 
-  organization        Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization        Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   /// Composite FK: the policy and patient must share an organization.
-  patient             Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
-  primarySuperbills   Superbill[]  @relation("SuperbillPrimaryInsurance")
-  secondarySuperbills Superbill[]  @relation("SuperbillSecondaryInsurance")
+  patient             Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  primarySuperbills   Superbill[]          @relation("SuperbillPrimaryInsurance")
+  secondarySuperbills Superbill[]          @relation("SuperbillSecondaryInsurance")
+  priorAuthorizations PriorAuthorization[]
 
   @@unique([organizationId, id])
   /// Target for Superbill's links, so a claim uses only its own patient's policies.
@@ -797,6 +806,7 @@ model Encounter {
   superbills    Superbill[]
   labOrders     LabOrder[]
   prescriptions Prescription[]
+  documents     PatientDocument[]
 
   @@unique([organizationId, id])
   /// Target for Appointment's link, so a note and its appointment share a patient.
@@ -1387,4 +1397,143 @@ model Prescription {
   @@index([organizationId, status, createdAt(sort: Desc)])
   @@index([organizationId, prescriberId, status, createdAt(sort: Desc)])
   @@index([organizationId, locationId, createdAt(sort: Desc)])
+}
+
+enum DocumentCategory {
+  INSURANCE_CARD
+  REFERRAL
+  IMAGING_REPORT
+  EXTERNAL_LAB
+  CONSENT_FORM
+  OTHER
+}
+
+enum PriorAuthorizationStatus {
+  DRAFT
+  SUBMITTED
+  PENDING_INFO
+  APPROVED
+  DENIED
+  EXPIRED
+}
+
+// ─────────────────────────────────────────────
+// 11. Patient documents & prior authorizations
+// ─────────────────────────────────────────────
+// CHECKs and the triggers that freeze a stored file's details and control
+// authorization status changes live in the migration SQL. Hard
+// DELETE/TRUNCATE is blocked on both tables.
+
+/// One uploaded file in the chart. The file itself is never replaced: a wrong
+/// file or wrong patient is soft-deleted and uploaded again.
+model PatientDocument {
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organizationId String  @db.Uuid
+  /// Never changes after upload.
+  patientId      String  @db.Uuid
+  /// The visit this belongs to, if any.
+  encounterId    String? @db.Uuid
+
+  // Document metadata (editable)
+  /// e.g. "BCBS Insurance Card Front/Back", "Lumbar Spine MRI Report"
+  title        String           @db.VarChar(200)
+  category     DocumentCategory
+  /// Date on the document itself (can differ from the upload date).
+  documentDate DateTime         @db.Date
+  notes        String?          @db.VarChar(1000)
+
+  // File storage reference (never changes after upload)
+  /// Original filename, for display and download only. Never used as a path.
+  fileName      String @db.VarChar(255)
+  /// "application/pdf", "image/jpeg" or "image/png" (CHECK).
+  mimeType      String @db.VarChar(100)
+  fileSizeBytes Int
+  /// Path relative to storage/uploads/, never in public/:
+  /// "<organizationId>/<patientId>/<random uuid>.pdf". The CHECK requires this
+  /// row's own organization and patient, so it cannot point at another's file.
+  storageKey    String @unique @db.VarChar(255)
+
+  // Tracking
+  uploadedByUserId String    @db.Uuid
+  /// Set together with reviewedAt, or both null.
+  reviewedByUserId String?   @db.Uuid
+  reviewedAt       DateTime? @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+  /// Hides the document. The file stays on disk.
+  deletedAt        DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the visit must belong to the same patient.
+  encounter    Encounter?   @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  uploadedBy   User         @relation("DocumentUploadedBy", fields: [organizationId, uploadedByUserId], references: [organizationId, id], onDelete: Restrict)
+  reviewedBy   User?        @relation("DocumentReviewedBy", fields: [organizationId, reviewedByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, documentDate(sort: Desc)])
+  @@index([organizationId, encounterId])
+}
+
+/// One pre-authorization request to a payer. Always created as DRAFT.
+model PriorAuthorization {
+  id                 String  @id @default(uuid(7)) @db.Uuid
+  organizationId     String  @db.Uuid
+  /// Never changes after creation.
+  patientId          String  @db.Uuid
+  /// The policy it was requested under.
+  patientInsuranceId String? @db.Uuid
+  orderingProviderId String  @db.Uuid
+
+  // Clinical & payer details
+  /// e.g. "MRI Lumbar Spine w/o Contrast"
+  serviceDescription String  @db.VarChar(300)
+  /// CPT/HCPCS, comma-separated, e.g. "72148" or "97110, 97140". Null for
+  /// pharmacy-benefit drugs, which have no CPT or HCPCS code.
+  cptCodes           String? @db.VarChar(100)
+  /// Comma-separated ICD-10-CM, e.g. "M54.50".
+  icd10Codes         String  @db.VarChar(100)
+  /// Payer name when requested. Kept if the policy later changes.
+  payerNameSnapshot  String  @db.VarChar(200)
+  /// Issued by the payer. Required once approved.
+  authNumber         String? @db.VarChar(100)
+  /// Payer tracking or case number while the request is open.
+  referenceNumber    String? @db.VarChar(100)
+
+  // Status & validity window
+  status         PriorAuthorizationStatus @default(DRAFT)
+  /// Null on a draft, required after that.
+  submittedAt    DateTime?                @db.Timestamptz(6)
+  /// Required when APPROVED, DENIED or EXPIRED.
+  decisionDate   DateTime?                @db.Date
+  /// Both dates are required when APPROVED or EXPIRED.
+  effectiveDate  DateTime?                @db.Date
+  /// Last day the authorization is valid.
+  expirationDate DateTime?                @db.Date
+  /// e.g. 1 scan or 12 PT visits. Null when the payer sets no limit.
+  approvedUnits  Int?
+  /// Never above approvedUnits.
+  usedUnits      Int                      @default(0)
+  /// Required when DENIED. Stays visible during an appeal.
+  denialReason   String?                  @db.VarChar(500)
+  notes          String?                  @db.VarChar(1000)
+
+  // Tracking
+  createdByUserId String    @db.Uuid
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  /// Entered in error or withdrawn. Blocked once units are used.
+  deletedAt       DateTime? @db.Timestamptz(6)
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient          Patient           @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes patientId, so the policy must belong to the same patient.
+  patientInsurance PatientInsurance? @relation(fields: [organizationId, patientId, patientInsuranceId], references: [organizationId, patientId, id], onDelete: Restrict)
+  orderingProvider User              @relation("PriorAuthOrderingProvider", fields: [organizationId, orderingProviderId], references: [organizationId, id], onDelete: Restrict)
+  createdBy        User              @relation("PriorAuthCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, patientInsuranceId])
+  @@index([organizationId, status, expirationDate])
 }

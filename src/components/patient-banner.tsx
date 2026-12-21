@@ -3,15 +3,15 @@ import { AllergyAlertStrip } from "@/src/components/clinical/allergy-alert-strip
 import { COVERAGE_LABELS, formatAge, formatDate, PRIORITY_LABELS, SEX_LABELS, toIsoDate } from "@/src/lib/patient-format";
 import type { PatientChart } from "@/src/lib/patients";
 
-export type ChartTab = "face-sheet" | "clinical" | "soap-notes" | "labs" | "rx";
+export type ChartTab = "face-sheet" | "clinical" | "soap-notes" | "labs" | "rx" | "documents";
 
-const CHART_TABS: { label: string; tab?: ChartTab; path?: string }[] = [
+const CHART_TABS: { label: string; tab: ChartTab; path: string }[] = [
   { label: "Face Sheet", tab: "face-sheet", path: "" },
   { label: "Clinical Profile", tab: "clinical", path: "/clinical" },
   { label: "SOAP Notes", tab: "soap-notes", path: "/encounters" },
   { label: "Labs & Orders", tab: "labs", path: "/labs" },
   { label: "Medications & Rx", tab: "rx", path: "/rx" },
-  { label: "Documents" },
+  { label: "Documents", tab: "documents", path: "/documents" },
 ];
 
 /** A policy counts as active coverage today unless it has not started or has ended. */
@@ -117,7 +117,7 @@ export function PatientChartHeader({
                 >
                   {label}
                 </span>
-              ) : path !== undefined ? (
+              ) : (
                 // No prefetch: opening a chart tab is an audited VIEW.
                 <Link
                   href={`/patients/${patient.id}${path}`}
@@ -126,11 +126,6 @@ export function PatientChartHeader({
                 >
                   {label}
                 </Link>
-              ) : (
-                <span className="flex items-center gap-1.5 border-b-2 border-transparent px-4 py-2.5 text-sm text-slate-500">
-                  {label}
-                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">Soon</span>
-                </span>
               )}
             </li>
           ))}

@@ -137,6 +137,32 @@ enum AppointmentStatus {
   CANCELLED
 }
 
+enum SuperbillStatus {
+  DRAFT
+  READY_TO_SUBMIT
+  SUBMITTED
+  ACCEPTED
+  DENIED
+  PARTIALLY_PAID
+  PAID
+  PATIENT_BALANCE
+  VOID
+}
+
+enum BillingTransactionSource {
+  INSURANCE_PRIMARY
+  INSURANCE_SECONDARY
+  PATIENT
+  ADJUSTMENT
+}
+
+enum BillingTransactionType {
+  PAYMENT
+  CONTRACTUAL_ADJUSTMENT
+  WRITEOFF
+  REFUND
+}
+
 // ─────────────────────────────────────────────
 // 1. Multi-tenancy
 // ─────────────────────────────────────────────
@@ -176,6 +202,11 @@ model Organization {
   encounterAmendments   EncounterAmendment[]
   appointments          Appointment[]
   providerScheduleRules ProviderScheduleRule[]
+  feeScheduleItems      FeeScheduleItem[]
+  superbills            Superbill[]
+  superbillDiagnoses    SuperbillDiagnosis[]
+  superbillLineItems    SuperbillLineItem[]
+  billingTransactions   BillingTransaction[]
 }
 
 /// Facility: a physical or telehealth location under an Organization.
@@ -204,6 +235,7 @@ model ClinicLocation {
   encounters    Encounter[]
   appointments  Appointment[]
   scheduleRules ProviderScheduleRule[]
+  superbills    Superbill[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, name])
@@ -250,6 +282,9 @@ model User {
   appointmentsProvided Appointment[]            @relation("AppointmentProvider")
   appointmentsCreated  Appointment[]            @relation("AppointmentCreatedBy")
   scheduleRules        ProviderScheduleRule[]   @relation("ScheduleRuleProvider")
+  superbillsProvided   Superbill[]              @relation("SuperbillProvider")
+  superbillsCreated    Superbill[]              @relation("SuperbillCreatedBy")
+  billingTransactions  BillingTransaction[]     @relation("BillingTransactionRecordedBy")
 
   @@unique([organizationId, id])
   @@index([organizationId])
@@ -371,7 +406,8 @@ model AuditLog {
 // 4. Patient master registry
 // ─────────────────────────────────────────────
 
-/// Per-organization counter for human-readable numbers (key "MRN" for now).
+/// Per-organization counter for human-readable numbers: key "MRN" for patients,
+/// "CLM" for claims (the first claim inserts 1001, so it is CLM-001001).
 /// The next MRN is taken with INSERT ... ON CONFLICT DO UPDATE ... RETURNING
 /// in the same transaction as the patient insert. A rollback also rolls back
 /// the counter, so MRNs have no gaps or duplicates.
@@ -461,6 +497,7 @@ model Patient {
   vitals          PatientVital[]
   encounters      Encounter[]
   appointments    Appointment[]
+  superbills      Superbill[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, mrn])
@@ -498,11 +535,15 @@ model PatientInsurance {
   updatedAt             DateTime                 @updatedAt @db.Timestamptz(6)
   deletedAt             DateTime?                @db.Timestamptz(6)
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization        Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   /// Composite FK: the policy and patient must share an organization.
-  patient      Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  patient             Patient      @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  primarySuperbills   Superbill[]  @relation("SuperbillPrimaryInsurance")
+  secondarySuperbills Superbill[]  @relation("SuperbillSecondaryInsurance")
 
   @@unique([organizationId, id])
+  /// Target for Superbill's links, so a claim uses only its own patient's policies.
+  @@unique([organizationId, patientId, id])
   @@index([organizationId, patientId])
   @@index([organizationId, payerId])
 }
@@ -689,6 +730,8 @@ model Encounter {
   procedures   EncounterProcedure[]
   amendments   EncounterAmendment[]
   appointment  Appointment?
+  /// At most one live claim; voided and deleted ones stay as history.
+  superbills   Superbill[]
 
   @@unique([organizationId, id])
   /// Target for Appointment's link, so a note and its appointment share a patient.
@@ -844,4 +887,192 @@ model ProviderScheduleRule {
   @@unique([organizationId, id])
   @@index([organizationId, providerId, dayOfWeek])
   @@index([organizationId, locationId, dayOfWeek])
+}
+
+// ─────────────────────────────────────────────
+// 8. Billing, superbills & claims
+// ─────────────────────────────────────────────
+// All money is integer cents. CHECKs, partial unique indexes and the triggers
+// that own the totals, freeze claims and protect the ledger live in the
+// migration SQL. Hard DELETE/TRUNCATE is blocked on all five tables.
+
+/// Clinic charge master: the standard fee per CPT/HCPCS code.
+/// One active fee per code + modifier (partial unique index).
+model FeeScheduleItem {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  organizationId   String    @db.Uuid
+  /// 5 characters, e.g. "99213", "G0439".
+  cptCode          String    @db.VarChar(5)
+  /// One pricing modifier, e.g. "26" or "TC". Null = the code's base fee.
+  modifier         String?   @db.VarChar(2)
+  description      String    @db.VarChar(300)
+  standardFeeCents Int
+  isActive         Boolean   @default(true)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt        DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, cptCode])
+}
+
+/// Claim header, created as DRAFT from a SIGNED or AMENDED encounter.
+/// One live claim per encounter (partial unique index: not VOID, not deleted).
+model Superbill {
+  id             String @id @default(uuid(7)) @db.Uuid
+  organizationId String @db.Uuid
+  /// e.g. "CLM-001001", from OrganizationSequence key "CLM". Never reused.
+  claimNumber    String @db.VarChar(20)
+  encounterId    String @db.Uuid
+  patientId      String @db.Uuid
+  /// Rendering provider, prefilled from the encounter.
+  providerId     String @db.Uuid
+  locationId     String @db.Uuid
+
+  // Payer snapshot
+  /// Null for self-pay.
+  primaryInsuranceId   String? @db.Uuid
+  secondaryInsuranceId String? @db.Uuid
+  /// Primary payer as billed, e.g. "Medicare" or "Self Pay".
+  payerNameSnapshot    String  @db.VarChar(200)
+  /// Required when primaryInsuranceId is set, unless that policy is SELF_PAY.
+  memberIdSnapshot     String? @db.VarChar(50)
+  /// CMS code: "11" office, "02" telehealth, "10" telehealth at home.
+  placeOfServiceCode   String  @db.VarChar(2)
+
+  status SuperbillStatus @default(DRAFT)
+
+  // Totals in cents. Set only by triggers; any value the app sends is replaced.
+  totalChargeCents   Int @default(0)
+  insurancePaidCents Int @default(0)
+  adjustmentCents    Int @default(0)
+  patientPaidCents   Int @default(0)
+  /// Charge - insurance paid - adjustments - patient paid. Negative = credit.
+  /// Always 0 on a VOID claim.
+  balanceDueCents    Int @default(0)
+
+  /// Latest submission. Null until first submitted, then never cleared.
+  submittedAt     DateTime? @db.Timestamptz(6)
+  /// Required while status = DENIED; kept afterwards as history.
+  denialReason    String?   @db.VarChar(500)
+  notes           String?   @db.VarChar(2000)
+  createdByUserId String    @db.Uuid
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  /// Drafts with no transactions only. Otherwise use VOID.
+  deletedAt       DateTime? @db.Timestamptz(6)
+
+  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient            Patient              @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Restrict)
+  /// These three include patientId, so the note and policies must be this patient's.
+  encounter          Encounter            @relation(fields: [organizationId, patientId, encounterId], references: [organizationId, patientId, id], onDelete: Restrict)
+  primaryInsurance   PatientInsurance?    @relation("SuperbillPrimaryInsurance", fields: [organizationId, patientId, primaryInsuranceId], references: [organizationId, patientId, id], onDelete: Restrict)
+  secondaryInsurance PatientInsurance?    @relation("SuperbillSecondaryInsurance", fields: [organizationId, patientId, secondaryInsuranceId], references: [organizationId, patientId, id], onDelete: Restrict)
+  provider           User                 @relation("SuperbillProvider", fields: [organizationId, providerId], references: [organizationId, id], onDelete: Restrict)
+  location           ClinicLocation       @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict)
+  createdBy          User                 @relation("SuperbillCreatedBy", fields: [organizationId, createdByUserId], references: [organizationId, id], onDelete: Restrict)
+  diagnoses          SuperbillDiagnosis[]
+  lineItems          SuperbillLineItem[]
+  transactions       BillingTransaction[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, claimNumber])
+  @@index([organizationId, encounterId])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, patientId, createdAt(sort: Desc)])
+  @@index([organizationId, providerId, createdAt(sort: Desc)])
+  @@index([organizationId, locationId, createdAt(sort: Desc)])
+}
+
+/// ICD-10-CM code as billed. Copied from the signed encounter when the claim is
+/// created, then editable while the claim is DRAFT; the SOAP note never changes.
+model SuperbillDiagnosis {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @db.Uuid
+  superbillId    String    @db.Uuid
+  /// ICD-10-CM, stored uppercase with the dot, e.g. "E11.9", "I10".
+  icd10Code      String    @db.VarChar(8)
+  description    String    @db.VarChar(300)
+  /// 1 = primary, up to 12 (the CMS-1500 limit). Unique among live codes.
+  sequence       Int       @db.SmallInt
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  superbill    Superbill    @relation(fields: [organizationId, superbillId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, superbillId])
+  @@index([organizationId, icd10Code])
+}
+
+/// One charge line. Codes and price are copied, so later fee schedule changes
+/// never alter an existing claim. Editable only while the claim is DRAFT.
+model SuperbillLineItem {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  organizationId    String    @db.Uuid
+  superbillId       String    @db.Uuid
+  /// 1-50, unique among the claim's live lines.
+  sequence          Int       @db.SmallInt
+  cptCode           String    @db.VarChar(5)
+  /// Up to 4 modifiers, e.g. "25" or "25,95" (same format as EncounterProcedure).
+  modifier          String?   @db.VarChar(11)
+  description       String    @db.VarChar(300)
+  /// Up to 4 SuperbillDiagnosis.sequence values, e.g. "1,2".
+  /// Optional on a draft, required to leave DRAFT.
+  diagnosisPointers String?   @db.VarChar(20)
+  units             Int       @default(1) @db.SmallInt
+  unitChargeCents   Int
+  /// Always units x unitChargeCents (CHECK).
+  lineTotalCents    Int
+  createdAt         DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(6)
+  deletedAt         DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  superbill    Superbill    @relation(fields: [organizationId, superbillId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, superbillId])
+  @@index([organizationId, cptCode])
+}
+
+/// Payment, adjustment or refund on a claim. Append-only: UPDATE and DELETE
+/// are blocked, so there is no updatedAt or deletedAt.
+model BillingTransaction {
+  id                    String                   @id @default(uuid(7)) @db.Uuid
+  organizationId        String                   @db.Uuid
+  superbillId           String                   @db.Uuid
+  /// Check, ERA or card date. Can be earlier than createdAt.
+  transactionDate       DateTime                 @db.Date
+  source                BillingTransactionSource
+  type                  BillingTransactionType
+  /// Always above 0. The type decides whether it lowers or raises the balance.
+  amountCents           Int
+  /// Check, ERA or receipt number. Never a card number.
+  referenceNumber       String?                  @db.VarChar(100)
+  notes                 String?                  @db.VarChar(1000)
+  /// Set when this row cancels an earlier one entered in error. Same source,
+  /// type and amount as the original, counted with the opposite sign.
+  reversesTransactionId String?                  @db.Uuid
+  recordedByUserId      String                   @db.Uuid
+  /// Set by the database, so it cannot be backdated.
+  createdAt             DateTime                 @default(now()) @db.Timestamptz(6)
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  superbill    Superbill           @relation(fields: [organizationId, superbillId], references: [organizationId, id], onDelete: Restrict)
+  recordedBy   User                @relation("BillingTransactionRecordedBy", fields: [organizationId, recordedByUserId], references: [organizationId, id], onDelete: Restrict)
+  /// Includes superbillId, so a reversal stays on the same claim.
+  reverses     BillingTransaction? @relation("TransactionReversal", fields: [organizationId, superbillId, reversesTransactionId], references: [organizationId, superbillId, id], onDelete: Restrict)
+  reversedBy   BillingTransaction? @relation("TransactionReversal")
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, superbillId, id])
+  /// A transaction can be reversed only once.
+  @@unique([organizationId, superbillId, reversesTransactionId])
+  @@index([organizationId, superbillId, createdAt])
+  @@index([organizationId, transactionDate])
 }

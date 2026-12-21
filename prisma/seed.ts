@@ -766,6 +766,51 @@ const APPOINTMENTS: Record<string, SeedAppointment> = {
   },
 };
 
+// Clinic charge master, in cents. Made-up sample fees, not payer rates.
+const FEE_SCHEDULE = [
+  { cptCode: "99202", description: "New patient office visit, straightforward", standardFeeCents: 95_00 },
+  { cptCode: "99203", description: "New patient office visit, low complexity", standardFeeCents: 145_00 },
+  { cptCode: "99204", description: "New patient office visit, moderate complexity", standardFeeCents: 210_00 },
+  { cptCode: "99205", description: "New patient office visit, high complexity", standardFeeCents: 280_00 },
+  { cptCode: "99212", description: "Established patient office visit, straightforward", standardFeeCents: 75_00 },
+  { cptCode: "99213", description: "Established patient office visit, low complexity", standardFeeCents: 115_00 },
+  { cptCode: "99214", description: "Established patient office visit, moderate complexity", standardFeeCents: 165_00 },
+  { cptCode: "99215", description: "Established patient office visit, high complexity", standardFeeCents: 225_00 },
+  { cptCode: "20610", description: "Large joint injection or aspiration, without ultrasound", standardFeeCents: 140_00 },
+  { cptCode: "J3301", description: "Triamcinolone acetonide injection, per 10 mg", standardFeeCents: 25_00 },
+];
+
+// Claim for Robert Thompson's signed December 1 encounter. Charges are $405.00
+// (165 + 140 + 4 x 25). With a made-up Medicare allowed amount of $198.00,
+// Medicare writes off $207.00 and pays 80% ($158.40), leaving $39.60 for the
+// Medigap policy or the patient. Codes come from the encounter, prices from the
+// fee schedule.
+const SAMPLE_CLAIM = {
+  patient: "Robert Thompson",
+  encounterDate: at("2026-12-01T16:00:00Z"),
+  placeOfServiceCode: "11",
+  submittedAt: at("2026-12-02T15:00:00Z"),
+  notes: "Medicare primary has paid. Waiting for the Medigap plan to pay the 20% coinsurance.",
+  transactions: [
+    {
+      transactionDate: date("2026-12-17"),
+      source: "INSURANCE_PRIMARY",
+      type: "CONTRACTUAL_ADJUSTMENT",
+      amountCents: 207_00,
+      referenceNumber: "ERA-DEMO-20261217",
+      notes: "Charge above the Medicare allowed amount",
+    },
+    {
+      transactionDate: date("2026-12-17"),
+      source: "INSURANCE_PRIMARY",
+      type: "PAYMENT",
+      amountCents: 158_40,
+      referenceNumber: "ERA-DEMO-20261217",
+      notes: "Medicare Part B payment, 80% of the allowed amount",
+    },
+  ],
+} as const;
+
 /** A wall-clock time at the clinic, `dayOffset` days from today, as UTC. */
 function clinicTime(dayOffset: number, time: string, timeZone: string): Date {
   const day = new Date(`${localDateTimeIn(timeZone).slice(0, 10)}T00:00:00Z`);
@@ -1170,6 +1215,144 @@ async function seed(prisma: PrismaClient) {
         });
       }
 
+      // Fee schedule. A code already present in any form, even inactive or
+      // deleted, is skipped, so fees changed later in the app are left alone.
+      const billerId = getOrThrow(userIds, "Biller");
+      const auditBilling = (action: "CREATE" | "UPDATE", resourceType: string, resourceId: string, changes: Prisma.InputJsonObject) =>
+        tx.auditLog.create({
+          data: {
+            organizationId,
+            actorUserId: billerId,
+            actorRole: "Biller",
+            action,
+            resourceType,
+            resourceId,
+            userAgent: "prisma-seed",
+            changes,
+          },
+        });
+
+      for (const fee of FEE_SCHEDULE) {
+        const found = await tx.feeScheduleItem.count({ where: { organizationId, cptCode: fee.cptCode, modifier: null } });
+        if (found > 0) continue;
+        const row = await tx.feeScheduleItem.create({ data: { ...fee, organizationId } });
+        await auditBilling("CREATE", "FeeScheduleItem", row.id, { before: null, after: { ...fee, modifier: null } });
+      }
+
+      // Sample claim, added only while the encounter has no claim of any kind.
+      const [claimFirstName, claimLastName] = SAMPLE_CLAIM.patient.split(" ");
+      const billed = await tx.encounter.findFirst({
+        where: {
+          organizationId,
+          encounterDate: SAMPLE_CLAIM.encounterDate,
+          status: { in: ["SIGNED", "AMENDED"] },
+          patient: { firstName: claimFirstName, lastName: claimLastName },
+        },
+        include: {
+          diagnoses: { where: { deletedAt: null }, orderBy: { sequence: "asc" } },
+          procedures: { where: { deletedAt: null }, orderBy: { createdAt: "asc" } },
+          patient: { include: { insurances: { where: { deletedAt: null, isActive: true } } } },
+          superbills: { select: { id: true } },
+        },
+      });
+      if (!billed) {
+        console.log("Skipped the sample claim: its signed encounter was not found.");
+      } else if (billed.superbills.length === 0) {
+        const primary = billed.patient.insurances.find((policy) => policy.priority === "PRIMARY");
+        const secondary = billed.patient.insurances.find((policy) => policy.priority === "SECONDARY");
+        if (!primary) throw new Error("The sample claim needs a primary policy.");
+
+        const { lastValue } = await tx.organizationSequence.upsert({
+          where: { organizationId_key: { organizationId, key: "CLM" } },
+          create: { organizationId, key: "CLM", lastValue: 1001 },
+          update: { lastValue: { increment: 1 } },
+        });
+
+        // Highest-priced service first, as listed in the encounter seed.
+        const codeOrder = ["99214", "20610", "J3301"];
+        const procedures = [...billed.procedures].sort((a, b) => codeOrder.indexOf(a.cptCode) - codeOrder.indexOf(b.cptCode));
+        const lines = [];
+        for (const [index, procedure] of procedures.entries()) {
+          const fee = await tx.feeScheduleItem.findFirstOrThrow({
+            where: { organizationId, cptCode: procedure.cptCode, modifier: null, isActive: true, deletedAt: null },
+          });
+          lines.push({
+            sequence: index + 1,
+            cptCode: procedure.cptCode,
+            modifier: procedure.modifier,
+            description: procedure.description,
+            diagnosisPointers: procedure.linkedDiagnosisSequence,
+            units: procedure.units,
+            unitChargeCents: fee.standardFeeCents,
+            lineTotalCents: procedure.units * fee.standardFeeCents,
+          });
+        }
+        const diagnoses = billed.diagnoses.map(({ sequence, icd10Code, description }) => ({ sequence, icd10Code, description }));
+
+        const claim = await tx.superbill.create({
+          data: {
+            organizationId,
+            claimNumber: `CLM-${String(lastValue).padStart(6, "0")}`,
+            encounterId: billed.id,
+            patientId: billed.patientId,
+            providerId: billed.providerId,
+            locationId: billed.locationId,
+            primaryInsuranceId: primary.id,
+            secondaryInsuranceId: secondary?.id ?? null,
+            payerNameSnapshot: primary.payerName,
+            memberIdSnapshot: primary.memberId,
+            placeOfServiceCode: SAMPLE_CLAIM.placeOfServiceCode,
+            notes: SAMPLE_CLAIM.notes,
+            createdByUserId: billerId,
+            // organizationId comes from the claim through the composite FK.
+            diagnoses: { create: diagnoses },
+            lineItems: { create: lines },
+          },
+        });
+        await auditBilling("CREATE", "Superbill", claim.id, {
+          before: null,
+          after: {
+            claimNumber: claim.claimNumber,
+            encounterId: billed.id,
+            patientId: billed.patientId,
+            status: "DRAFT",
+            diagnoses: diagnoses.map((d) => d.icd10Code),
+            lineItems: lines.map((l) => ({ cptCode: l.cptCode, modifier: l.modifier, units: l.units, lineTotalCents: l.lineTotalCents })),
+          },
+        });
+
+        // The database sets the totals, so only status fields are written here.
+        const setStatus = async (
+          before: Prisma.InputJsonObject & { status: string },
+          data: { status: "READY_TO_SUBMIT" | "SUBMITTED" | "ACCEPTED" | "PARTIALLY_PAID"; submittedAt?: Date },
+        ) => {
+          await tx.superbill.update({ where: { organizationId_id: { organizationId, id: claim.id } }, data });
+          await auditBilling("UPDATE", "Superbill", claim.id, {
+            before,
+            after: { status: data.status, ...(data.submittedAt && { submittedAt: data.submittedAt.toISOString() }) },
+          });
+        };
+        await setStatus({ status: "DRAFT" }, { status: "READY_TO_SUBMIT" });
+        await setStatus({ status: "READY_TO_SUBMIT", submittedAt: null }, { status: "SUBMITTED", submittedAt: SAMPLE_CLAIM.submittedAt });
+        await setStatus({ status: "SUBMITTED" }, { status: "ACCEPTED" });
+        for (const entry of SAMPLE_CLAIM.transactions) {
+          const row = await tx.billingTransaction.create({
+            data: { ...entry, organizationId, superbillId: claim.id, recordedByUserId: billerId },
+          });
+          await auditBilling("CREATE", "BillingTransaction", row.id, {
+            before: null,
+            after: {
+              superbillId: claim.id,
+              source: entry.source,
+              type: entry.type,
+              amountCents: entry.amountCents,
+              referenceNumber: entry.referenceNumber,
+            },
+          });
+        }
+        await setStatus({ status: "ACCEPTED" }, { status: "PARTIALLY_PAID" });
+      }
+
       const where = { organizationId };
       return {
         organizations: await tx.organization.count({ where: { id: organizationId } }),
@@ -1191,6 +1374,11 @@ async function seed(prisma: PrismaClient) {
         encounterProcedures: await tx.encounterProcedure.count({ where }),
         providerScheduleRules: await tx.providerScheduleRule.count({ where }),
         appointments: await tx.appointment.count({ where }),
+        feeScheduleItems: await tx.feeScheduleItem.count({ where }),
+        superbills: await tx.superbill.count({ where }),
+        superbillDiagnoses: await tx.superbillDiagnosis.count({ where }),
+        superbillLineItems: await tx.superbillLineItem.count({ where }),
+        billingTransactions: await tx.billingTransaction.count({ where }),
         auditLogs: await tx.auditLog.count({ where }),
       };
     },
